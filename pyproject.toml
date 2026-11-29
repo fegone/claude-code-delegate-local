@@ -26,4 +26,4 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["delegate_wait", "delegate_state", "server", "gemini_jobs", "dsh_jobs"]
+py-modules = ["delegate_wait", "delegate_state", "server", "gemini_jobs", "dsh_jobs", "process_group"]

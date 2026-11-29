@@ -95,7 +95,7 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | Endpoint de LiteLLM. |
 | `DELEGATE_LOCAL_KEY` | Sin configurar | Clave enviada como token Bearer y como `x-api-key`. |
 | `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Alias HTTP predeterminado. |
-| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias predeterminado para los agentes de programación reconocidos. |
+| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias para los agentes de programación reconocidos cuando se omite `model`. |
 | `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Directorio global de agentes Markdown. |
 | `DELEGATE_GATEWAY` | `litellm` | Selecciona `litellm` o `bifrost`. |
 | `DELEGATE_GATEWAY_FILE` | Sin configurar | Reemplaza el selector al iniciar. Usa un archivo regular de tu propiedad con modo `0600` y contenido `{"selector":"bifrost"}` o su equivalente para LiteLLM. |
@@ -113,12 +113,12 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Margen de cola y frecuencia de avisos de progreso del lote, en segundos. |
 | `DELEGATE_CONCURRENCY_DEFAULT` | 4 | Tamaño del grupo HTTP cuando el modelo no coincide con un grupo específico. |
 | `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Cupos HTTP compartidos, directorio de bloqueos e intervalo de reintento en segundos. |
-| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 1 / 10 | Activa el modelo HTTP de respaldo y fija la espera de cupo en segundos. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Activa el respaldo HTTP al omitir `model` y fija la espera de cupo en segundos. |
 | `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Activa el streaming HTTP y los marcadores de caché en los modelos compatibles. |
 | `DELEGATE_RESEND_REASONING` | `auto` | Reenvía el razonamiento para DeepSeek en modo automático. Usa `always` o `never` para cambiarlo. |
 | `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Recordatorios de finalización y cantidad de resultados recientes de herramientas que se conservan. |
 | `DELEGATE_MAX_READ_FILE_BYTES`, `DELEGATE_MAX_WRITE_BYTES` | 64 MiB / 8 MiB | Límites de tamaño de archivo para las herramientas del agente HTTP. |
-| `DELEGATE_ALLOW_PATH_ESCAPE`, `DELEGATE_RUN_BASH` | 0 / 1 | Permite el acceso a archivos fuera del directorio de trabajo y activa la ejecución de comandos, respectivamente. |
+| `DELEGATE_RUN_BASH` | 1 | Habilita la ejecución de comandos para los agentes HTTP. |
 | `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Plazos para comandos locales y de nube y tope absoluto, en segundos. |
 | `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / sin configurar | Máximo de comandos simultáneos y variables adicionales para procesos hijos, separadas por comas. |
 | `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Registro de ejecuciones, ruta del registro y umbral de rotación. |
@@ -194,7 +194,7 @@ Cada tarea admite una etiqueta opcional `tag` con el formato `[a-z0-9][a-z0-9-]{
 
 ## Concurrencia y modelos de respaldo
 
-Las llamadas HTTP usan el grupo con el prefijo coincidente más largo. Todos los alias `glm-*` comparten seis cupos. `deepseek-v4-flash*`, `qwen-3-8-max*` y `ornith*` tienen seis cupos por grupo y `local-*` tiene dos. Usa `DELEGATE_CONCURRENCY_<BUCKET>` para cambiar un límite, con letras mayúsculas y guiones bajos en lugar de signos. Las cadenas de respaldo configuradas pueden probar otro modelo HTTP ante un error elegible o un grupo saturado. `local-*`, `ornith*`, `codex*` y `gpt-*` quedan fuera de esas cadenas. Usa `DELEGATE_FAILOVER=0` para desactivar el respaldo HTTP.
+Las llamadas HTTP usan el grupo con el prefijo coincidente más largo. Todos los alias `glm-*` comparten seis cupos. `deepseek-v4-flash*`, `qwen-3-8-max*` y `ornith*` tienen seis cupos por grupo y `local-*` tiene dos. Usa `DELEGATE_CONCURRENCY_<BUCKET>` para cambiar un límite, con letras mayúsculas y guiones bajos en lugar de signos. Un `model` explícito fija el alias. Con `DELEGATE_FAILOVER=1` y `model` omitido, un grupo saturado puede probar otro modelo antes de empezar. `local-*`, `ornith*`, `codex*` y `gpt-*` quedan fuera de esas cadenas.
 
 Codex y dsh tienen límites compartidos globales y por proyecto, con una tarea concurrente por copia de trabajo. Los worktrees vinculados comparten el límite por proyecto. Usa un worktree separado para cada tarea de edición en paralelo. Codex reintenta hasta tres veces las tareas asíncronas limitadas por tasa y puede reducir temporalmente la admisión tras varios incidentes. Antigravity tiene límites propios de cola y concurrencia por servidor.
 

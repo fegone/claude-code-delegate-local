@@ -2,12 +2,10 @@
 subscription (no API key). Mirrors the Codex tools: one blocking call plus submit / poll /
 cancel for non-blocking jobs.
 
-    agy -p "<task>" --model gemini-3.8-flash-<effort> --output-format json \
-        --dangerously-skip-permissions --print-timeout <N>s </dev/null
+    agy --input-format stream-json --output-format stream-json \
+        --model gemini-3.8-flash-<effort> --dangerously-skip-permissions --print-timeout <N>s
 
-agy prints ONE JSON object on stdout: {conversation_id, status, response, duration_seconds,
-num_turns, usage}. Without -p and without a TTY it opens a TUI and hangs, so -p and a closed
-stdin are always set.
+Send one NDJSON user event on stdin and read the final result event on stdout.
 
 Scope: jobs have an in-memory fast path and per-server snapshots in ~/.gemini-jobs.
 Dead sessions are recovered on first use; remote polls are read-only. Caps: DELEGATE_GEMINI_MAX_CONCURRENT (default 4), DELEGATE_GEMINI_MAX_QUEUE
@@ -27,7 +25,6 @@ import math
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import tempfile
@@ -36,6 +33,7 @@ import uuid
 from collections import deque
 
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, state_directories, METADATA_FIELDS, TERMINAL, metadata, persist_failed, remote_jobs, read_json, tag_recently_used, valid_tag, watch_fields, sanitize_snapshot
+from process_group import start_managed_process
 
 EFFORTS = ("low", "medium", "high")
 DEFAULT_EFFORT = "medium"
@@ -128,7 +126,8 @@ def _sb_path(p: str) -> str:
 def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ...] | None = None,
                   system_read: tuple[str, ...] | None = None, git_dirs: tuple[str, ...] = (),
                   agy_home: str | None = None, *, shell: bool = False, read_only: bool = False,
-                  protected: tuple[str, ...] = (), agy_binary: str | None = None) -> str:
+                  protected: tuple[str, ...] = (), agy_binary: str | None = None,
+                  protected_roots: tuple[str, ...] | None = None) -> str:
     """Seatbelt profile. Last matching rule wins, so each allow follows the deny it carves out.
     Reads: deny-by-default for the whole filesystem; only SYSTEM_READ_PATHS, the workdir, ~/.gemini and Keychains.
     Writes: allow-list only (workdir, temp dirs, agy state paths, a few /dev nodes).
@@ -137,7 +136,7 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     git_dirs: READ-ONLY extra paths (the common git dir of a worktree, resolved by resolve_git_dirs()).
     Network is left open (agy must reach Google): documented residual risk."""
     home = os.path.realpath(home or os.path.expanduser("~"))
-    wd = os.path.realpath(workdir)
+    wd = workdir if shell else os.path.realpath(workdir)
     tmp_dirs = tuple(os.path.realpath(path) for path in (tmp_dirs or ()))
     keychains = () if shell else (os.path.join(home, "Library", "Keychains"),)
     ah = os.path.realpath(agy_home) if agy_home else None
@@ -152,8 +151,9 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
           "; (config, hooks, worktree pointer file): unjailed git run later would execute it. Last rule wins."]
     L.append(f'(deny file-write* (literal "{_sb_path(os.path.join(wd, ".git"))}") '
              f'(subpath "{_sb_path(os.path.join(wd, ".git"))}")')
-    L.append(f'  (regex #"^{re.escape(wd)}/(.*/)?\\.git(/.*)?$"))')
-    private_roots = state_directories(protected, home=home)
+    git_pattern = rf"^{re.escape(wd)}/(.*/)?\.[gG][iI][tT](/.*)?$"
+    L.append(f'  (regex #"{git_pattern}"))')
+    private_roots = state_directories(protected, home=home) if protected_roots is None else protected_roots
     for private_root in private_roots:
         L.append(f'(deny file-write* (subpath "{_sb_path(private_root)}"))')
     if shell:
@@ -201,6 +201,10 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     for p in (wd, *tmp_dirs, *([ah] if ah else []), *keychains, *git_dirs):
         L.append(f'  (subpath "{_sb_path(p)}")')
     L.append(")")
+    if shell:
+        L.append(f'(deny file-read* (regex #"{git_pattern}"))')
+        for path in git_dirs:
+            L.append(f'(allow file-read* (subpath "{_sb_path(path)}"))')
     for private_root in private_roots:
         L.append(f'(deny file-read* (subpath "{_sb_path(private_root)}"))')
     if shell:
@@ -445,9 +449,9 @@ async def preflight(profile_path: str, workdir: str, git_dirs: tuple[str, ...]) 
     wd = os.path.realpath(workdir)
     for argv in (["/usr/bin/stat", wd], ["/bin/ls", wd], *[["/usr/bin/stat", g] for g in git_dirs]):
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await start_managed_process(
                 SANDBOX_EXEC, "-f", profile_path, *argv, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             try:
                 await collect_process_output(proc, timeout=PREFLIGHT_TIMEOUT_S)
             except asyncio.TimeoutError:
@@ -509,27 +513,8 @@ def child_env() -> dict[str, str]:
 
 
 def kill_group(proc) -> None:
-    if proc.returncode is not None:
-        reap_group(proc)
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except (ProcessLookupError, OSError):
-            pass
-
-
-def reap_group(proc) -> None:
-    """Kill leftovers of the process group even after the leader exited."""
-    pid = getattr(proc, "pid", None)
-    if pid is None:
-        return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    if proc.returncode is None:
+        proc.kill()
 
 
 def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY) -> tuple[dict | None, dict]:
@@ -584,9 +569,9 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY) -> 
 AGY_SANDBOX_FLAG = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "1").lower() in ("1", "true", "yes")
 
 
-def _build_cmd(binary: str, task: str, model: str, timeout_s: int, profile_path: str) -> list[str]:
-    cmd = [SANDBOX_EXEC, "-f", profile_path, binary, "-p", task, "--model", model,
-           "--output-format", "json", "--dangerously-skip-permissions",
+def _build_cmd(binary: str, model: str, timeout_s: int, profile_path: str) -> list[str]:
+    cmd = [SANDBOX_EXEC, "-f", profile_path, binary, "--model", model,
+           "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions",
            "--print-timeout", f"{timeout_s}s"]
     if AGY_SANDBOX_FLAG:
         cmd.append("--sandbox")  # agy's own terminal restrictions, on top of Seatbelt
@@ -605,17 +590,8 @@ async def _drain(stream, cap: int) -> bytes:
     return bytes(buf)
 
 
-async def _wait_for_process_group(proc) -> None:
-    # asyncio's wait() can wait for pipe EOF as well as child exit. A descendant
-    # holding a pipe open must be killed before we can finish draining it.
-    while proc.returncode is None:
-        await asyncio.sleep(0.05)
-    reap_group(proc)
-    await proc.wait()
-
-
 async def collect_process_output(proc, *drains, timeout, terminate=kill_group):
-    tasks = [asyncio.create_task(coro) for coro in (*drains, _wait_for_process_group(proc))]
+    tasks = [asyncio.create_task(coro) for coro in (*drains, proc.wait())]
     try:
         results = await asyncio.wait_for(asyncio.gather(*tasks), timeout)
     except BaseException:
@@ -653,12 +629,21 @@ def _mark_quota(out: dict) -> dict:
     return out
 
 
-def parse_output(stdout: bytes, stderr: bytes, rc: int | None) -> dict:
+def parse_output(stdout: bytes, stderr: bytes, rc: int | None, *, stream: bool = False) -> dict:
     """Turn agy's raw output into a result dict."""
     tail = stderr_tail(stderr)
     text = stdout.decode("utf-8", "replace").strip()
     data = None
-    if text:
+    if stream:
+        for line in reversed(text.splitlines()):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("event") == "result":
+                data = event.get("result")
+                break
+    elif text:
         try:
             data = json.loads(text)
         except ValueError:
@@ -748,14 +733,17 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
 
 
 async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) -> dict:
-    cmd = _build_cmd(binary, task, norm["model"], timeout_s, profile_path)
+    cmd = _build_cmd(binary, norm["model"], timeout_s, profile_path)
     t0 = time.time()
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=norm["workdir"], stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True, env={**child_env(), "HOME": norm["agy_home"], "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()},
-        )
+        with tempfile.TemporaryFile(dir=norm["agy_home"]) as prompt:
+            prompt.write(json.dumps({"event": "user", "message": {"content": task}}).encode("utf-8") + b"\n")
+            prompt.seek(0)
+            proc = await start_managed_process(
+                *cmd, cwd=norm["workdir"], stdin=prompt,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env={**child_env(), "HOME": norm["agy_home"], "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()},
+            )
     except FileNotFoundError:
         return {"success": False, "error": f"agy binary no encontrado ('{binary}')."}
     except OSError as e:
@@ -771,7 +759,7 @@ async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) 
     except asyncio.TimeoutError:
         return {"success": False, "status": "timeout", "error": f"agy timeout tras {timeout_s}s",
                 "elapsed_s": round(time.time() - t0, 1), **base}
-    res = parse_output(stdout, stderr, proc.returncode)
+    res = parse_output(stdout, stderr, proc.returncode, stream=True)
     res.update(base)
     res["elapsed_s"] = round(time.time() - t0, 1)
     return res
@@ -828,6 +816,9 @@ def _owner_lock(base, sid):
     except BlockingIOError:
         fh.close()
         return None
+    except OSError:
+        fh.close()
+        raise
     return fh
 
 
@@ -866,9 +857,10 @@ class GeminiJobs:
             persist_failed(self.jobs, "gemini", e)
             return False
 
-    def ensure_loaded(self) -> None:
-        if self.loaded:
-            return
+    def ensure_loaded(self) -> bool:
+        if self.loaded and self.owner_fh is not None and not self.owner_fh.closed:
+            return True
+        self.loaded = False
         try:
             base = state_dir()
             self.owner_fh = _owner_lock(base, self.sid)
@@ -876,7 +868,7 @@ class GeminiJobs:
                 raise OSError("gemini owner lock unavailable")
         except OSError as e:
             persist_failed(self.jobs, "gemini", e)
-            return
+            return False
         self.loaded = True
         for path in sorted(base.glob("jobs.*.json")):
             sid = path.name[5:-5]
@@ -912,6 +904,8 @@ class GeminiJobs:
                 persist_failed(self.jobs, "gemini", e)
             finally:
                 lk.close()
+
+        return True
 
     def _max_concurrent(self) -> int:
         return _env_int("DELEGATE_GEMINI_MAX_CONCURRENT", 4)
@@ -963,7 +957,8 @@ class GeminiJobs:
             return {"success": False, "error": "agy binary no encontrado (brew install --cask antigravity-cli)"}
         if len(self.queue) + len(planned) > self._max_queue():
             return {"success": False, "error": f"cola llena (máx {self._max_queue()} en espera)"}
-        self.ensure_loaded()
+        if not self.ensure_loaded():
+            return {"success": False, "error": "gemini_owner_lock_unavailable"}
         out = []
         for i, task, norm in planned:
             jid = f"gm-{uuid.uuid4().hex[:10]}"

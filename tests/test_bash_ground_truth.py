@@ -60,14 +60,14 @@ def _dispatch_con_comandos(tmp_path, comandos):
         server._load_agent, server._call_backend = orig_load, orig_call
 
 
-def test_un_comando_que_falla_queda_registrado(tmp_path):
+def test_un_comando_que_falla_queda_registrado(tmp_path, shell_runtime):
     out = _dispatch_con_comandos(tmp_path, ["true", "exit 3"])
     assert out["bash_calls"] == 2, out
     assert out["bash_failures"] == 1, "el `exit 3` tenia que contarse como fallo"
     assert out["last_bash_exit"] == 3, out
 
 
-def test_el_modelo_dice_todo_verde_y_los_hechos_dicen_otra_cosa(tmp_path):
+def test_el_modelo_dice_todo_verde_y_los_hechos_dicen_otra_cosa(tmp_path, shell_runtime):
     """El caso real: cierra afirmando exito con el ultimo comando en rojo."""
     out = _dispatch_con_comandos(tmp_path, ["exit 1"])
     assert "verde" in out.get("final_response", "").lower(), \
@@ -77,7 +77,7 @@ def test_el_modelo_dice_todo_verde_y_los_hechos_dicen_otra_cosa(tmp_path):
     assert out["bash_failures"] == 1
 
 
-def test_todo_bien_no_inventa_fallos(tmp_path):
+def test_todo_bien_no_inventa_fallos(tmp_path, shell_runtime):
     out = _dispatch_con_comandos(tmp_path, ["true", "echo hola"])
     assert out["bash_calls"] == 2
     assert out["bash_failures"] == 0, "no puede marcar fallos donde no los hubo"

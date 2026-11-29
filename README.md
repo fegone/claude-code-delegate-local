@@ -95,7 +95,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | Default LiteLLM endpoint. |
 | `DELEGATE_LOCAL_KEY` | Unset | Key sent as both bearer token and `x-api-key`. |
 | `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Default HTTP model alias. |
-| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Default alias for recognized coding agents. |
+| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias for recognized coding agents when `model` is omitted. |
 | `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Global Markdown agent directory. |
 | `DELEGATE_GATEWAY` | `litellm` | Select `litellm` or `bifrost`. |
 | `DELEGATE_GATEWAY_FILE` | Unset | Overrides the selector at startup. Use an owned regular file with mode `0600` containing `{"selector":"bifrost"}` or the equivalent for LiteLLM. |
@@ -113,12 +113,12 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Batch queue allowance and progress heartbeat, in seconds. |
 | `DELEGATE_CONCURRENCY_DEFAULT` | 4 | HTTP pool size when no model bucket matches. |
 | `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Shared HTTP slots, lock directory, and retry interval in seconds. |
-| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Opt into HTTP failover and set fallback slot wait in seconds. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Opt into HTTP failover for omitted models and set fallback slot wait in seconds. |
 | `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Enable HTTP streaming and cache markers for supported models. |
 | `DELEGATE_RESEND_REASONING` | `auto` | Replay reasoning for DeepSeek in auto mode. Use `always` or `never` to override. |
 | `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Completion nudges and retained recent tool results. |
 | `DELEGATE_MAX_READ_FILE_BYTES`, `DELEGATE_MAX_WRITE_BYTES` | 64 MiB / 8 MiB | File size limits for the HTTP agent tools. |
-| `DELEGATE_ALLOW_PATH_ESCAPE`, `DELEGATE_RUN_BASH` | 0 / 1 | Allow file tools outside the workdir and enable shell execution, respectively. |
+| `DELEGATE_RUN_BASH` | 1 | Enables shell execution for HTTP agents. |
 | `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Local and cloud shell timeouts and the hard cap, in seconds. |
 | `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / unset | Maximum concurrent shell calls and extra child environment variables, comma-separated. |
 | `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Dispatch logging, log path, and rotation threshold. |
@@ -194,7 +194,7 @@ Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fr
 
 ## Concurrency pools and failover
 
-HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. With `DELEGATE_FAILOVER=1`, saturated HTTP pools can try another model before work begins. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains.
+HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. An explicit `model` pins the alias. With `DELEGATE_FAILOVER=1` and `model` omitted, saturated HTTP pools can try another model before work begins. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains.
 
 Codex and dsh use shared global and per-project limits, with one concurrent job per checkout. Linked worktrees share the project limit. Use a separate worktree for each parallel editing task. Codex retries throttled async jobs up to three times and can temporarily reduce admission after repeated throttling. Antigravity has its own per-server queue and concurrency limits.
 

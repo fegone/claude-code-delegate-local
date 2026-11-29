@@ -407,7 +407,7 @@ def test_relectura_post_eviccion_se_reejecuta(tmp_path):
     assert any("ya esta en tu contexto" in v for v in vistos), "el dedup F3 sigue vivo"
 
 
-async def test_mutations_invalidate_reads_and_commands_always_rerun(tmp_path, monkeypatch):
+async def test_mutations_invalidate_reads_and_commands_always_rerun(tmp_path, monkeypatch, shell_runtime):
     import server
 
     path = tmp_path / "f.txt"

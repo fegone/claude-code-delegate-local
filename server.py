@@ -22,6 +22,7 @@ import atexit
 import fcntl
 from functools import lru_cache
 import hashlib
+import io
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import subprocess
 import time
 import tempfile
 import urllib.parse
+import unicodedata
 import uuid
 from collections import deque
 from contextlib import ExitStack, asynccontextmanager
@@ -161,7 +163,7 @@ if GATEWAY == GATEWAY_BIFROST:
             ) from None
 DEFAULT_MODEL = os.getenv("DELEGATE_LOCAL_MODEL", "local-qwen-3-6-35b")
 # Optional: auto-route coding agents to a coder-tuned alias when the caller does
-# NOT pass model explicitly (i.e., model still == DEFAULT_MODEL). OPT-IN — defaults
+# NOT pass model explicitly. OPT-IN — defaults
 # to DEFAULT_MODEL, so nothing is rewritten unless you set a distinct alias via env:
 #   DELEGATE_LOCAL_CODING_MODEL=<your-coding-model>
 CODING_AGENTS = {"coder", "webdev", "backend", "devops", "frontend", "fullstack", "security"}
@@ -766,10 +768,6 @@ MAX_READ_FILE_BYTES = int(os.getenv("DELEGATE_MAX_READ_FILE_BYTES", str(64 * 102
 MAX_WRITE_BYTES = int(os.getenv("DELEGATE_MAX_WRITE_BYTES", str(8 * 1024 * 1024)))
 
 # ── Agent-tool sandboxing ────────────────────────────────────────────────────
-# Confine read_file/write_file to the agent's workdir (blocks ../ traversal, absolute
-# escape, and symlink escape). Set DELEGATE_ALLOW_PATH_ESCAPE=1 for the legacy
-# unconfined behaviour.
-ALLOW_PATH_ESCAPE = os.getenv("DELEGATE_ALLOW_PATH_ESCAPE", "0").lower() in ("1", "true", "yes")
 # run_bash kill-switch (default ON — coding agents need it to run tests) + bounds.
 RUN_BASH_ENABLED = os.getenv("DELEGATE_RUN_BASH", "1").lower() not in ("0", "false", "no")
 RUN_BASH_TIMEOUT = int(os.getenv("DELEGATE_RUN_BASH_TIMEOUT", "120"))
@@ -945,7 +943,10 @@ def _full_profile_tool(fn):
 # ────────────────────────────────────────────────────────────────────────────────
 # Helpers: cargar system prompts de agentes existentes
 # ────────────────────────────────────────────────────────────────────────────────
-def _read_regular_under(root, parts, cap: int | None = None) -> bytes:
+_AGENT_DEFINITION_CAP = 64 * 1024
+
+
+def _read_regular_under(root, parts, cap: int) -> bytes:
     flags = os.O_RDONLY | os.O_NOFOLLOW
     with ExitStack() as stack:
         fd = os.open(root, flags | os.O_DIRECTORY)
@@ -954,17 +955,19 @@ def _read_regular_under(root, parts, cap: int | None = None) -> bytes:
             fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
         with os.fdopen(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd), "rb") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise OSError("regular file required")
-            data = file.read() if cap is None else file.read(cap + 1)
-            if cap is not None and len(data) > cap:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("single-link regular file required")
+            data = file.read(cap + 1)
+            if len(data) > cap:
                 raise OSError("file exceeds byte limit")
             return data
 
 
 def _parse_md_with_frontmatter(path: pathlib.Path, root: pathlib.Path | None = None) -> tuple[dict, str]:
     """Lee un .md con frontmatter YAML simple. Devuelve (frontmatter_dict, body_text)."""
-    raw = _read_regular_under(root or path.parent, path.relative_to(root or path.parent).parts).decode("utf-8")
+    root = root or path.parent
+    raw = _read_regular_under(root, path.relative_to(root).parts, _AGENT_DEFINITION_CAP).decode("utf-8")
     if not raw.startswith("---"):
         return ({}, raw)
     parts = raw.split("---", 2)
@@ -1068,28 +1071,174 @@ AGENT_TOOLS = [
 ]
 
 
-def _safe_resolve(workdir: str, path: str) -> str:
-    """Resolve `path` (relative to workdir, or absolute) and confine it to workdir unless
-    DELEGATE_ALLOW_PATH_ESCAPE=1. Blocks ../ traversal, absolute-path escape and symlink
-    escape (uses realpath). Raises ValueError on violation."""
+_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _http_absolute(path: str) -> pathlib.Path:
+    absolute = pathlib.Path("/" + os.path.abspath(path).lstrip("/"))
+    # macOS supplies these root-owned aliases for the corresponding /private trees.
+    if os.uname().sysname == "Darwin" and absolute.parts[1:2] in {("tmp",), ("var",), ("etc",)}:
+        return pathlib.Path("/private", *absolute.parts[1:])
+    return absolute
+
+
+def _http_relative(root: pathlib.Path, path: str) -> pathlib.Path:
     if not isinstance(path, str) or not path:
         raise ValueError("path inválido")
-    root = pathlib.Path(workdir).resolve()
-    raw = pathlib.Path(path)
-    candidate = raw if raw.is_absolute() else (root / raw)
-    resolved = candidate.resolve()
-    if ALLOW_PATH_ESCAPE:
-        return str(resolved)
-    if resolved != root and root not in resolved.parents:
+    candidate = _http_absolute(os.path.join(root, path))
+    if not candidate.is_relative_to(root):
         raise ValueError(f"path escapes workdir (blocked): {path}")
-    return str(resolved)
+    return candidate.relative_to(root)
+
+
+def _safe_resolve(workdir: str, path: str) -> str:
+    """Check lexical confinement. Actual access must use descriptor-relative opens."""
+    root = _http_absolute(workdir)
+    return str(root / _http_relative(root, path))
+
+
+def _http_path_in(path: pathlib.Path, root: pathlib.Path) -> bool:
+    # Also cover filesystem aliases that differ only in case or Unicode normalization.
+    return tuple(_http_path_key(part) for part in path.parts[:len(root.parts)]) == tuple(
+        _http_path_key(part) for part in root.parts
+    )
+
+
+def _http_path_key(part: str) -> str:
+    return unicodedata.normalize("NFD", part).casefold()
+
+
+def _http_git_path(path: pathlib.Path) -> bool:
+    return any(_http_path_key(part) == ".git" for part in path.parts)
+
+
+class _HTTPFilePolicy:
+    """Shared checkout, job-state and Git boundary for the native tools and Seatbelt."""
+
+    def __init__(self, workdir: str, *, extra_state=()):
+        self.root = _http_absolute(workdir)
+        self.protected = delegate_state.state_directories((str(_codex_state_base()), *extra_state))
+        self.private = tuple(map(pathlib.Path, self.protected))
+        if (_http_path_in(pathlib.Path.home().resolve(), self.root) or self.is_private(self.root)
+                or _http_git_path(self.root)):
+            raise ValueError("workdir forbidden")
+
+    def is_private(self, path: pathlib.Path) -> bool:
+        return any(_http_path_in(path, private) for private in self.private)
+
+    def git_dirs(self, root_fd: int) -> tuple[str, ...]:
+        """Validate Git metadata from the pinned checkout before allowing shell reads."""
+        local_git = self.root / ".git"
+        try:
+            with ExitStack() as stack:
+                try:
+                    git_fd = _open_http_metadata(stack, root_fd, ".git")
+                except FileNotFoundError:
+                    return ()
+                if stat.S_ISDIR(os.fstat(git_fd).st_mode):
+                    _check_http_git_config(git_fd, require_config=True)
+                    return (str(local_git),)
+
+                prefix, marker, target = _read_http_metadata(git_fd).strip().partition(": ")
+                admin = _http_absolute(os.path.join(self.root, target))
+                common = admin.parent.parent
+                if (prefix != "gitdir" or not marker or admin.parent.name != "worktrees"
+                        or common.name != ".git" or self.is_private(common)):
+                    raise ValueError("unverified linked worktree")
+                common_fd = _open_http_absolute_directory(stack, common)
+                admin_fd = _open_http_directories(stack, common_fd, ("worktrees", admin.name))
+                for name, expected in (("commondir", common), ("gitdir", local_git)):
+                    value = _read_http_metadata(_open_http_metadata(stack, admin_fd, name)).strip()
+                    if not value or _http_absolute(os.path.join(admin, value)) != expected:
+                        raise ValueError("unverified linked worktree")
+                _check_http_git_config(common_fd, require_config=True)
+                _check_http_git_config(admin_fd, require_config=False)
+                return (str(local_git), str(common), str(admin))
+        except (OSError, ValueError) as error:
+            raise ValueError("shell_git_config") from error
+
+    def target(self, path: str, *, write: bool) -> pathlib.Path:
+        candidate = pathlib.Path(_safe_resolve(str(self.root), path))
+        relative = candidate.relative_to(self.root)
+        if self.is_private(candidate):
+            raise ValueError("protected path")
+        if _http_git_path(relative) and (
+            write or relative.parts[0] != ".git" or _http_git_path(pathlib.Path(*relative.parts[1:]))
+            or "git-crypt" in map(_http_path_key, relative.parts[1:])
+        ):
+            raise ValueError("protected Git path")
+        return relative
+
+    def open_root(self, stack: ExitStack) -> int:
+        return _open_http_absolute_directory(stack, self.root)
+
+
+def _open_http_absolute_directory(stack: ExitStack, path: pathlib.Path) -> int:
+    root = os.open(path.anchor, _DIRECTORY_OPEN_FLAGS)
+    stack.callback(os.close, root)
+    return _open_http_directories(stack, root, path.parts[1:])
+
+
+def _open_http_directories(stack: ExitStack, parent: int, parts, *, create: bool = False) -> int:
+    for part in parts:
+        try:
+            child = os.open(part, _DIRECTORY_OPEN_FLAGS, dir_fd=parent)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(part, dir_fd=parent)
+            except FileExistsError:
+                pass
+            child = os.open(part, _DIRECTORY_OPEN_FLAGS, dir_fd=parent)
+        stack.callback(os.close, child)
+        parent = child
+    return parent
+
+
+_HTTP_GIT_METADATA_BYTES = 1024 * 1024
+
+
+def _open_http_metadata(stack: ExitStack, parent: int, name: str) -> int:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def _read_http_metadata(fd: int) -> str:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Git metadata must be a single-link regular file")
+    with os.fdopen(fd, "rb", closefd=False) as file:
+        data = file.read(_HTTP_GIT_METADATA_BYTES + 1)
+    if len(data) > _HTTP_GIT_METADATA_BYTES:
+        raise ValueError("Git metadata too large")
+    return data.decode("utf-8", errors="replace")
+
+
+def _check_http_git_config(git_fd: int, *, require_config: bool) -> None:
+    try:
+        os.stat("git-crypt", dir_fd=git_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Git crypt metadata is protected")
+    with ExitStack() as stack:
+        for name in ("config", "config.worktree"):
+            try:
+                fd = _open_http_metadata(stack, git_fd, name)
+            except FileNotFoundError:
+                if name == "config" and require_config:
+                    raise
+            else:
+                if _gemini_jobs._config_credential_problem(_read_http_metadata(fd)):
+                    raise ValueError("Git config contains credentials")
 
 
 def _kill_process_group(proc: "asyncio.subprocess.Process") -> None:
     """Kill the whole process group of a subprocess started with start_new_session=True,
     so children (shells, test runners) don't survive a timeout/cancellation."""
     if proc.returncode is not None:
-        _gemini_jobs.reap_group(proc)
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)  # pgid == pid; a reused non-leader pid raises ESRCH
@@ -1306,32 +1455,41 @@ async def _run_bash(workdir: str, command: str, timeout=None,
 
 
 async def _run_confined_shell(workdir, command, temp, timeout, default_timeout, read_only):
-    storage = os.path.dirname(temp)
-    root = pathlib.Path(workdir).resolve()
-    home = pathlib.Path.home().resolve()
-    private = delegate_state.state_directories((storage,))
-    if home.is_relative_to(root) or any(root.is_relative_to(path) for path in private):
+    try:
+        policy = _HTTPFilePolicy(workdir, extra_state=(os.path.dirname(temp),))
+    except ValueError:
         return "ERROR: shell_workdir_forbidden"
-    git_dirs, git_error = _gemini_jobs.resolve_git_dirs(workdir)
-    if git_error:
-        return "ERROR: shell_git_config"
-    profile = _gemini_jobs.build_profile(workdir, tmp_dirs=(temp,), git_dirs=git_dirs,
-                                         shell=True, read_only=read_only, protected=(storage,))
-    proc = await asyncio.create_subprocess_exec(
-        _gemini_jobs.SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", command,
-        cwd=workdir, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-        env={**_child_env(), **_gemini_jobs.git_env(), "HOME": temp, "TMPDIR": temp},
-    )
+    with ExitStack() as stack:
+        root_fd = policy.open_root(stack)
+        try:
+            git_dirs = policy.git_dirs(root_fd)
+        except ValueError:
+            return "ERROR: shell_git_config"
+        profile = _gemini_jobs.build_profile(
+            str(policy.root), tmp_dirs=(temp,), git_dirs=git_dirs, shell=True,
+            read_only=read_only, protected_roots=policy.protected,
+        )
+        script = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=temp))
+        script.write(command)
+        script.flush()
+        proc = await _gemini_jobs.start_managed_process(
+            _gemini_jobs.SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c",
+            '_delegate_script=$1; shift; . "$_delegate_script"', "/bin/sh", script.name,
+            cwd_fd=root_fd, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env={**_child_env(), **_gemini_jobs.git_env(), "HOME": temp, "TMPDIR": temp},
+        )
+        return await _collect_shell_result(proc, timeout, default_timeout)
 
+
+async def _collect_shell_result(proc, timeout, default_timeout):
     eff_timeout = _resolve_bash_timeout(
         timeout, default_timeout if default_timeout else RUN_BASH_TIMEOUT
     )
     try:
         (out, out_size), (err, err_size) = await _gemini_jobs.collect_process_output(
             proc, _drain_shell_output(proc.stdout, 48004), _drain_shell_output(proc.stderr, 16004),
-            timeout=eff_timeout, terminate=_kill_process_group,
+            timeout=eff_timeout,
         )
     except asyncio.TimeoutError:
         return (
@@ -1395,69 +1553,85 @@ def _read_file_page(file, args: dict) -> str:
     return header + "".join(out) + continuation
 
 
+def _read_http_file(workdir: str, args: dict) -> str:
+    path = args["path"]
+    policy = _HTTPFilePolicy(workdir)
+    with ExitStack() as stack:
+        root = policy.open_root(stack)
+        relative = policy.target(path, write=False)
+        if not relative.parts:
+            return f"ERROR: {path!r} es un directorio, no un archivo."
+        git_metadata = relative.parts[0] == ".git"
+        if git_metadata:
+            policy.git_dirs(root)
+        try:
+            parent = _open_http_directories(stack, root, relative.parts[:-1])
+        except FileNotFoundError:
+            return f"ERROR: no existe {path!r} y su directorio padre tampoco."
+        try:
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            # Use the same pinned parent as the failed open. Filter private state names.
+            names = sorted(
+                name for name in os.listdir(parent)
+                if not policy.is_private(policy.root / relative.parent / name)
+            )[:20]
+            return f"ERROR: no existe {path!r}. En su directorio hay: {', '.join(names) or '(directorio vacio)'}."
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            return f"ERROR: {path!r} es un directorio, no un archivo."
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return "ERROR: single-link regular file required"
+        if info.st_size > MAX_READ_FILE_BYTES and not (args.get("offset") or args.get("limit")):
+            return "ERROR: file too large for an unpaged read; use offset/limit"
+        if git_metadata and _http_path_key(relative.name) in {"config", "config.worktree"}:
+            # The delivered bytes must be the same ones checked for credentials.
+            text = _read_http_metadata(fd)
+            if _gemini_jobs._config_credential_problem(text):
+                return "ERROR: protected Git config"
+            return _read_file_page(io.StringIO(text), args)
+        with os.fdopen(fd, encoding="utf-8", errors="replace", closefd=False) as file:
+            return _read_file_page(file, args)
+
+
+def _write_http_file(workdir: str, path: str, content: str) -> str:
+    policy = _HTTPFilePolicy(workdir)
+    with ExitStack() as stack:
+        root = policy.open_root(stack)
+        relative = policy.target(path, write=True)
+        if not relative.parts:
+            return f"ERROR: {path!r} es un directorio, no un archivo."
+        parent = _open_http_directories(stack, root, relative.parts[:-1], create=True)
+        # Truncate only after verifying the actual opened inode.
+        fd = os.open(relative.name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o666, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return "ERROR: single-link regular file required"
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as file:
+            file.truncate(0)
+            file.write(content)
+    return f"OK: wrote {len(content)} bytes to {path}"
+
+
 async def _execute_tool(workdir: str, name: str, args: dict[str, Any],
                         default_timeout: int | None = None, *, read_only: bool = False) -> str:
     """Ejecuta una tool del agente local. Devuelve string (limitado en tamaño)."""
     try:
         if name == "read_file":
-            try:
-                fpath = _safe_resolve(workdir, args["path"])
-            except ValueError as e:
-                return f"ERROR: {e}"
-            def read_page():
-                def open_regular(path, flags):
-                    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-
-                with open(fpath, encoding="utf-8", errors="replace", opener=open_regular) as file:
-                    info = os.fstat(file.fileno())
-                    if not stat.S_ISREG(info.st_mode):
-                        return "ERROR: regular file required"
-                    if info.st_size > MAX_READ_FILE_BYTES and not (args.get("offset") or args.get("limit")):
-                        return "ERROR: file too large for an unpaged read; use offset/limit"
-                    return _read_file_page(file, args)
-
-            try:
-                return await asyncio.to_thread(read_page)
-            except FileNotFoundError:
-                # F4: antes solo decia "no existe" y el agente gastaba turnos adivinando.
-                # Mostrarle el directorio le deja corregir el path en el mismo turno.
-                parent = os.path.dirname(fpath) or "."
-                try:
-                    vecinos = sorted(os.listdir(parent))[:20]
-                    pista = ", ".join(vecinos) if vecinos else "(directorio vacio)"
-                    return (
-                        f"ERROR: no existe {args['path']!r}. En {parent} hay: {pista}. "
-                        f"Usa run_bash con ls o find si necesitas buscarlo en otro sitio."
-                    )
-                except OSError:
-                    return (
-                        f"ERROR: no existe {args['path']!r} y su directorio padre tampoco. "
-                        f"Usa run_bash con find para ubicarlo."
-                    )
-            except IsADirectoryError:
-                return (
-                    f"ERROR: {args['path']!r} es un directorio, no un archivo. "
-                    f"Usa run_bash con ls para listarlo."
-                )
-        elif name == "write_file":
+            return await asyncio.to_thread(_read_http_file, workdir, args)
+        if name == "write_file":
             if read_only:
                 return "ERROR: read_only"
-            try:
-                path = _safe_resolve(workdir, args["path"])
-            except ValueError as e:
-                return f"ERROR: {e}"
             content = args.get("content")
             if not isinstance(content, str):
                 return "ERROR: content must be a string"
             if len(content.encode("utf-8", "ignore")) > MAX_WRITE_BYTES:
                 return f"ERROR: content too large (> {MAX_WRITE_BYTES} bytes)"
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            return f"OK: wrote {len(content)} bytes to {args['path']}"
-        elif name == "run_bash":
+            return await asyncio.to_thread(_write_http_file, workdir, args["path"], content)
+        if name == "run_bash":
             cmd = args.get("command")
             if not isinstance(cmd, str):
                 return "ERROR: command must be a string"
@@ -2109,12 +2283,20 @@ async def _call_backend(
 # ────────────────────────────────────────────────────────────────────────────────
 # Internal implementation — shared by delegate_to_local_agent and delegate_batch
 # ────────────────────────────────────────────────────────────────────────────────
+def _dispatch_model(agent_name: str, model: str | None) -> str:
+    if model is not None:
+        return model
+    if isinstance(agent_name, str) and agent_name.lower() in CODING_AGENTS:
+        return CODING_MODEL
+    return DEFAULT_MODEL
+
+
 async def _delegate_one_impl(
     agent_name: str,
     task: str,
     workdir: str = ".",
     max_turns: int = 0,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     max_tokens: int | None = None,
     ctx: Context | None = None,
     url: str | None = None,
@@ -2131,9 +2313,7 @@ async def _delegate_one_impl(
     global (see delegate_to_provider); default None => the module globals.
     """
     eff_mode = mode_tag if mode_tag is not None else MODE_TAG
-    # Auto-route coding agents to CODING_MODEL when caller didn't override model.
-    if model == DEFAULT_MODEL and agent_name.lower() in CODING_AGENTS:
-        model = CODING_MODEL
+    model = _dispatch_model(agent_name, model)
 
     # max_turns=0 (sentinel) => resolver por modelo: local 25 (benchmark 2026-07-03: 15
     # rompe tareas iterativas; conservalo), cloud 60 (auditoría 2026-09-24 §1).
@@ -2684,7 +2864,7 @@ async def _dispatch_bounded(
     task: str,
     workdir: str = ".",
     max_turns: int = 0,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     max_tokens: int | None = None,
     ctx: Context | None = None,
     url: str | None = None,
@@ -2708,7 +2888,7 @@ async def _dispatch_with_admission(
     task: str,
     workdir: str = ".",
     max_turns: int = 0,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     max_tokens: int | None = None,
     ctx: Context | None = None,
     url: str | None = None,
@@ -2716,10 +2896,7 @@ async def _dispatch_with_admission(
     mode_tag: str | None = None,
 ) -> dict:
     """Admit a dispatch within bounded provider waits before starting any model work."""
-    eff_model = model
-    if isinstance(agent_name, str) and model == DEFAULT_MODEL \
-            and agent_name.lower() in CODING_AGENTS:
-        eff_model = CODING_MODEL
+    eff_model = _dispatch_model(agent_name, model)
     t_queue0 = time.monotonic()
     sem, prov = await _get_provider_semaphore(eff_model)
     try:
@@ -2727,7 +2904,7 @@ async def _dispatch_with_admission(
             queued_s = time.monotonic() - t_queue0
             out = await _delegate_one_impl(
                 agent_name=agent_name, task=task, workdir=workdir, max_turns=max_turns,
-                model=model, max_tokens=max_tokens, ctx=ctx, url=url, key=key, mode_tag=mode_tag,
+                model=eff_model, max_tokens=max_tokens, ctx=ctx, url=url, key=key, mode_tag=mode_tag,
             )
             if isinstance(out, dict):
                 _log_dispatch(out, eff_model, prov, queued_s)
@@ -2736,7 +2913,7 @@ async def _dispatch_with_admission(
         queue_error = str(e)
 
     tried = [eff_model]
-    for alt in _failover_candidates(eff_model) if url is None else ():
+    for alt in _failover_candidates(eff_model) if model is None and url is None else ():
         alt_sem, alt_prov = await _get_provider_semaphore(alt)
         try:
             async with _provider_admission(alt_sem, alt_prov, FAILOVER_GRACE):
@@ -2759,7 +2936,7 @@ async def _dispatch_with_admission(
             if len(tried) > 1 else ""),
         "timeout_scope": "provider_queue",
         "agent_name": agent_name,
-        "model": model,
+        "model": eff_model,
         "failover_tried": tried[1:],
     }
     _log_dispatch(out, eff_model, prov, time.monotonic() - t_queue0)
@@ -2775,7 +2952,7 @@ async def delegate_to_local_agent(
     task: str,
     workdir: str = ".",
     max_turns: int = 0,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     max_tokens: int | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -2786,7 +2963,7 @@ async def delegate_to_local_agent(
         task: Complete task instructions.
         workdir: Project directory.
         max_turns: 0 selects 25 local or 60 cloud turns (hard cap 150).
-        model: Configured model alias.
+        model: Pins the alias. Omit for coding/general defaults and optional failover.
         max_tokens: Per-turn token cap; None selects by model.
     """
     return await _dispatch_bounded(
@@ -2822,6 +2999,7 @@ async def delegate_batch(
 
     Args:
         tasks: Dicts with agent_name, task and optional workdir, model, max_turns, max_tokens.
+            Explicit model pins the alias. Omit for coding/general defaults and optional failover.
         full: Include telemetry and nudge replies and remove the 900-character response cap.
     """
     if not isinstance(tasks, list) or len(tasks) == 0:
@@ -2863,7 +3041,6 @@ async def delegate_batch(
             }
         agent_name = agent_name.strip()
         task_str = task_str.strip()
-        model = t.get("model", DEFAULT_MODEL)
         try:
             # Semáforo POR PROVEEDOR: las tareas de backends distintos no compiten entre
             # sí. Lo que exceda los slots de su proveedor espera aquí en vez de saturar
@@ -2877,7 +3054,7 @@ async def delegate_batch(
                 task=task_str,
                 workdir=t.get("workdir", "."),
                 max_turns=t.get("max_turns", 0),
-                model=model,
+                model=t.get("model"),
                 max_tokens=t.get("max_tokens"),  # None sentinel -> resolved by alias inside
                 ctx=None,  # nested per-task progress reporting omitted in batch
             )
@@ -3178,13 +3355,12 @@ async def _codex_installed_version() -> tuple | None:
         fingerprint = (binary, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if _codex_version_cache is not None and _codex_version_cache[0] == fingerprint:
             return _codex_version_cache[1]
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _gemini_jobs.start_managed_process(
             binary, "--version",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=_child_env(("CODEX_HOME",)),
-            start_new_session=True,
         )
         ((out, _),) = await _gemini_jobs.collect_process_output(
             proc, _drain_shell_output(proc.stdout, 4096), timeout=15,
@@ -4513,27 +4689,24 @@ def _codex_split_state(prev: dict) -> tuple[dict, dict]:
     return prev, {}
 
 
-def _codex_ensure_loaded() -> None:
+def _codex_ensure_loaded() -> bool:
     """First use after start: take our liveness lock, then adopt the job files of DEAD
     sessions only (their owner lock is free). Live sessions' files are never touched."""
     global _codex_loaded, _codex_owner_fh
-    if _codex_loaded:
-        return
-    _codex_loaded = True
+    if _codex_loaded and _codex_owner_fh is not None and not _codex_owner_fh.closed:
+        return True
+    _codex_loaded = False
     try:
         base = _codex_state_dir()
-    except OSError:
-        return
-    if _codex_owner_fh is not None:
-        _codex_owner_fh.close()
-    try:
+        if _codex_owner_fh is not None:
+            _codex_owner_fh.close()
         _codex_owner_fh = _flock_try(base / f"owner.{_codex_sid}.lock")
     except OSError as e:
         logging.getLogger(__name__).warning("codex owner lock unavailable: %s", redacted_exception(e))
         _codex_owner_fh = None
     if _codex_owner_fh is None:
-        _codex_loaded = False
-        return
+        return False
+    _codex_loaded = True
     for f in sorted(base.glob("jobs.*.json")):
         sid = f.name[len("jobs."):-len(".json")]
         if sid == _codex_sid:
@@ -4583,6 +4756,8 @@ def _codex_ensure_loaded() -> None:
                 shutil.rmtree(d, ignore_errors=True)
     except OSError:
         pass
+
+    return True
 
 
 def _codex_fail_queued(err: Exception) -> None:
@@ -4907,10 +5082,11 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
     downgrade or refusal unless allow_over_quota=True. Never send PHI/PII.
     Done is not verification. See README for sandbox and context-file limits.
     """
-    _codex_ensure_loaded()
-    _codex_install_shutdown_hooks()
     if not isinstance(tasks, list) or not tasks:
         return {"success": False, "error": "tasks debe ser una lista no vacía"}
+    if not _codex_ensure_loaded():
+        return {"success": False, "error": "codex_owner_lock_unavailable"}
+    _codex_install_shutdown_hooks()
     qerr, warning, downgrade = _codex_quota_gate(allow_over_quota)
     if qerr:
         return qerr

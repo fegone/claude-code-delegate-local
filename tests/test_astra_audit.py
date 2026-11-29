@@ -357,32 +357,20 @@ async def test_gemini_uses_private_temp_storage(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_shell_reaps_children_holding_pipes_after_leader_exit(tmp_path, monkeypatch):
-    import os
-
     workdir = tmp_path / "checkout"
     workdir.mkdir()
     temp = tmp_path / "state" / "shell"
     temp.mkdir(parents=True)
-    spawn = asyncio.create_subprocess_exec
-    leader = None
+    spawn = server._gemini_jobs.start_managed_process
 
     async def spawn_shell(*argv, **kwargs):
-        nonlocal leader
-        leader = await spawn(*argv[3:], **kwargs)
-        return leader
+        return await spawn(*argv[3:], **kwargs)
 
-    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", spawn_shell)
-    try:
-        result = await server._run_confined_shell(
-            str(workdir), 'sleep 3 & printf "complete"; exit 0', str(temp), 1, None, False,
-        )
-        assert "exit_code: 0" in result and "complete" in result
-    finally:
-        if leader is not None:
-            try:
-                os.killpg(leader.pid, 9)
-            except ProcessLookupError:
-                pass
+    monkeypatch.setattr(server._gemini_jobs, "start_managed_process", spawn_shell)
+    result = await server._run_confined_shell(
+        str(workdir), 'sleep 3 & printf "complete"; exit 0', str(temp), 1, None, False,
+    )
+    assert "exit_code: 0" in result and "complete" in result
 
 
 def test_gemini_invalid_json_has_safe_redaction_marker():

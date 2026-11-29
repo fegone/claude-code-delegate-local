@@ -16,7 +16,6 @@ Complete reference for all environment variables and supported backend setups.
 | `DELEGATE_HARD_MAX_TURNS` | `150` | No | Maximum turns per HTTP agent task. |
 | `DELEGATE_TOOL_PROFILE` | `full` | No | Set to `async` for the CLI job tools and gateway status. |
 | `DELEGATE_MAX_BATCH_SIZE` | `12` | No | Max tasks per `delegate_batch` call. |
-| `DELEGATE_ALLOW_PATH_ESCAPE` | `0` | No | `1` disables the workdir confinement on `read_file`/`write_file` (legacy behaviour). |
 | `DELEGATE_RUN_BASH` | `1` | No | `0` disables the `run_bash` agent tool. |
 | `DELEGATE_RUN_BASH_TIMEOUT` / `DELEGATE_RUN_BASH_CONCURRENCY` | `120` / `4` | No | `run_bash` per-call timeout (s) and max concurrent shells. |
 | `DELEGATE_MAX_READ_FILE_BYTES` / `DELEGATE_MAX_WRITE_BYTES` | `64MiB` / `8MiB` | No | Size guards for `read_file` / `write_file`. |

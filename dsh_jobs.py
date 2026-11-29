@@ -367,21 +367,20 @@ class DshJobs:
             persist_failed(self.jobs, "dsh", e)
             return False
 
-    def ensure_loaded(self) -> None:
+    def ensure_loaded(self) -> bool:
         """Take our liveness lock; adopt job files of DEAD sessions (owner lock free) marking
         queued/running as `lost`. Live sessions' files are never touched."""
-        if self.loaded:
-            return
-        self.loaded = True
+        if self.loaded and self.owner_fh is not None and not self.owner_fh.closed:
+            return True
+        self.loaded = False
         try:
             base = state_dir()
             self.owner_fh = _flock_try(base / f"owner.{self.sid}.lock")
         except OSError:
-            self.loaded = False
-            return
+            return False
         if self.owner_fh is None:
-            self.loaded = False
-            return
+            return False
+        self.loaded = True
         for f in sorted(base.glob("jobs.*.json")):
             sid = f.name[len("jobs."):-len(".json")]
             if sid == self.sid:
@@ -415,6 +414,8 @@ class DshJobs:
                         pass
             finally:
                 lk.close()
+
+        return True
 
     def recover(self, j: dict) -> None:
         pid = j.get("pid")
@@ -513,9 +514,10 @@ class DshJobs:
     async def submit(self, tasks) -> dict:
         if (off := disabled()):
             return off
-        self.ensure_loaded()
         if not isinstance(tasks, list) or not tasks:
             return {"success": False, "error": "tasks debe ser una lista no vacía"}
+        if not self.ensure_loaded():
+            return {"success": False, "error": "dsh_owner_lock_unavailable"}
         planned, errors = [], []
         for i, t in enumerate(tasks):
             p, err = self.validate(t)

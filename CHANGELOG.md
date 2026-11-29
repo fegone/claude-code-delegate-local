@@ -11,8 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - HTTP agent commands always rerun and invalidate cached reads, as do file writes. Private protocol metadata stays out of provider requests.
 - Removed unused server code and made the backend probe safe to import. Corrected the documented batch and turn limits.
 
-- Confined HTTP agent commands with macOS Seatbelt and private per-dispatch temp storage. Review agents can only read the checkout. Agent definitions reject symlinks, and Gemini jobs use a private temp directory.
-- Gemini grants read access to the configured launcher file so scripts can start without sharing the temp directory. HTTP shell commands use closed stdin. Both reap leftover process-group members before waiting for output pipes to close.
+- HTTP shell and file tools share checkout, job-state, and Git protections. Native file operations use descriptor-relative opens that reject symlinks and hardlinks. Removed the `DELEGATE_ALLOW_PATH_ESCAPE` override. Review agents can only read the checkout.
+- Agent definitions must be single-link regular files and are capped at 64 KiB.
+- Explicit HTTP model selections stay pinned. Omitting the model enables configured coding defaults and opt-in queue failover.
+- HTTP shell scripts use private 0600 files with closed stdin, and Gemini receives prompts on stdin. A live supervisor cleans up subprocess groups. Gemini grants read access to its configured launcher and keeps temp storage private.
+- Codex, Gemini, and DSH require the session owner lock before accepting queued jobs.
 - Codex receives its prompt on stdin, including context files up to 64 KiB. Empty output files fall back to typed final messages, and verified read-only Codex jobs can share a checkout.
 - Submit returns ID-based watcher commands for tagged and untagged jobs. The watcher expires jobs after consecutive missing scans.
 - HTTP and Codex deadlines cover admission and execution. Retries stop after progress, and HTTP provider failover requires explicit opt-in.

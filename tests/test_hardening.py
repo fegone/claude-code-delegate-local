@@ -8,6 +8,8 @@ import os
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import server  # noqa: E402
@@ -341,6 +343,7 @@ def test_success_gating_unknown_stop_reason():
     print("PASS unknown/content_filter con texto parcial -> success=False")
 
 
+@pytest.mark.usefixtures("shell_runtime")
 def test_run_bash_truncation_is_loud():
     """stdout cortado a 12000 chars no llevaba marcador: un resumen de fallos que
     caía después del corte se veía verde para el modelo (éxito con tests rojos)."""
@@ -402,6 +405,7 @@ def test_child_env_is_allowlisted():
     print("PASS _child_env es allowlist: los secretos no llegan al subproceso")
 
 
+@pytest.mark.usefixtures("shell_runtime")
 def test_run_bash_does_not_leak_env_secrets():
     """El de arriba prueba el helper; este prueba el hueco real, corriendo `env`."""
     os.environ["DELEGATE_LOCAL_KEY"] = "sk-secreto-no-debe-salir"
