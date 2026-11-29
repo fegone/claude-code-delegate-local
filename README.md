@@ -9,6 +9,7 @@ English · [Español](README.es.md)
 - [What it solves](#what-it-solves)
 - [Features](#features)
 - [Quick install](#quick-install)
+- [Choose a gateway](#choose-a-gateway)
 - [Configuration](#configuration)
 - [Tools exposed](#tools-exposed)
 - [Backends and model families](#backends-and-model-families)
@@ -16,10 +17,10 @@ English · [Español](README.es.md)
 - [Concurrency pools and failover](#concurrency-pools-and-failover)
 - [3-tier agent lookup](#3-tier-agent-lookup)
 - [Dual-format backend routing](#dual-format-backend-routing)
-- [Example: LiteLLM proxy](#example-litellm-proxy)
 - [Best practices](#best-practices)
 - [Further reading](#further-reading)
 - [Recent changes](#recent-changes)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## What it solves
@@ -34,21 +35,60 @@ English · [Español](README.es.md)
 
 ## Quick install
 
-Use Python 3.11 or later, uv, and Claude Code. From the repository checkout, run:
+Use Python 3.11 or later, uv, and Claude Code. Choose a gateway below, then run these commands from the repository checkout with the gateway environment flags added to the registration command.
 
 ```bash
 uv sync --locked
 claude mcp add delegate-local \
   --scope user \
-  --env DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages \
   -- uv run --directory "$(pwd)" python server.py
 ```
 
 Restart Claude Code after registration or changes to the MCP server. Install the watcher on your PATH with `uv tool install --force .`. Check that the shell used by Claude Code can run `delegate-wait --help`.
 
+## Choose a gateway
+
+| Gateway | When to choose it | What to configure |
+| --- | --- | --- |
+| [Bifrost](https://github.com/maximhq/bifrost) (recommended) | Go gateway designed for low latency. This project uses Bifrost in production. | Base URL, optional local URL, API mode, and virtual keys if required. |
+| LiteLLM (code default) | Python proxy with a wide provider list. | Messages endpoint and proxy key if required. Start with [the LiteLLM YAML example](examples/litellm.example.yaml). |
+
+Set the variables below in the Claude Code MCP server environment using `--env NAME=value` when registering the server. Set `DELEGATE_LOCAL_MODEL` if you need to select a different default model alias. The alias must exist on the configured backend.
+
+### Bifrost
+
+```dotenv
+DELEGATE_GATEWAY=bifrost
+DELEGATE_BIFROST_URL=https://bifrost.example.invalid
+DELEGATE_BIFROST_API=litellm
+```
+
+- `DELEGATE_BIFROST_URL` is required. Both URL variables accept HTTP(S) URLs with a host and no embedded credentials.
+- `local-*` and `ornith*` aliases use `DELEGATE_BIFROST_LOCAL_URL` when set, otherwise they use `DELEGATE_BIFROST_URL`. They use `DELEGATE_BIFROST_VK_LOCAL` for authentication. All other aliases use `DELEGATE_BIFROST_URL` and `DELEGATE_BIFROST_VK_CODE`. Set the relevant virtual keys if your gateway requires them. Requests send a configured key as both a Bearer token and `x-api-key`.
+- With a base URL, the default `DELEGATE_BIFROST_API=litellm` sends Anthropic messages to `/litellm/v1/messages` and OpenAI-format aliases to `/litellm/v1/chat/completions`. A base ending in `/litellm` gets `/v1/messages` appended, and a full `/v1/messages` endpoint is used as supplied for Anthropic messages. Set `DELEGATE_BIFROST_API=openai` to send all gateway-routed models to `/v1/chat/completions` on the selected base, with compatibility suffixes removed.
+- `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` caps output tokens for local aliases. It defaults to `16384` and accepts integers from `1` to `1000000`.
+
+Use the [Bifrost environment example](examples/bifrost.env.example) for optional settings. The [companion Bifrost kit](https://github.com/fegone/delegate-bifrost-kit) provides ready-made configuration and installers for macOS and WSL2.
+
+### LiteLLM
+
+```dotenv
+DELEGATE_GATEWAY=litellm
+DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages
+# DELEGATE_LOCAL_KEY=<proxy-key>
+```
+
+LiteLLM is selected when the selector is unset or blank. `DELEGATE_LOCAL_URL` defaults to the endpoint above. Anthropic-format requests use that endpoint directly. OpenAI-format aliases use `/v1/chat/completions` on the base derived from it. Set `DELEGATE_LOCAL_KEY` if your proxy requires authentication. Requests send it as both a Bearer token and `x-api-key`. Configure provider credentials in the proxy environment.
+
+### Startup selection and health checks
+
+Optionally set `DELEGATE_GATEWAY_FILE` to a nonempty path to override `DELEGATE_GATEWAY` at startup. Use a regular file owned by the MCP process user with mode `0600`, no symlink, and at most 4096 bytes of UTF-8 JSON, such as `{"selector":"bifrost"}` or `{"selector":"litellm"}`. An invalid file or an unknown active selector stops startup.
+
+Run `local_backend_status` to check liveness and available models for the default alias. LiteLLM checks `/health/liveliness` and `/v1/models` on the derived base. Bifrost checks `/health` with a trailing `/litellm` removed from that base and queries `/v1/models` on the derived base. With a plain Bifrost base URL, the model query goes to `/litellm/v1/models` in either API mode.
+
 ## Configuration
 
-Set these variables in the Claude Code MCP environment. Add `DELEGATE_LOCAL_KEY` there if your backend requires authentication. For a remote gateway, use your own URL in place of `https://<your-host>/v1/messages`. Model aliases must exist on the configured backend.
+Set these variables in the Claude Code MCP environment.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -173,10 +213,6 @@ The HTTP tools look for an agent definition in this order:
 
 For HTTP routing, the prefixes `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax-`, `moonshot-`, `kimi-`, `grok-`, and `mimo-` select OpenAI chat completions. Other aliases use Anthropic messages. Bifrost in `openai` mode uses chat completions on both routes. By default, eligible DeepSeek requests replay reasoning content between tool turns.
 
-## Example: LiteLLM proxy
-
-Use [the LiteLLM configuration example](examples/litellm.example.yaml) as a starting point. Set the provider credentials in the proxy's environment, start the proxy, and call `local_backend_status` to check that your alias is available.
-
 ## Best practices
 
 - Keep tasks scoped to a specific project directory and describe how to verify the result.
@@ -194,6 +230,10 @@ Use [the LiteLLM configuration example](examples/litellm.example.yaml) as a star
 ## Recent changes
 
 Version 0.8.0 updates the Codex default and quota rules, adds context files and tagged completion watches, shortens results, and expands the Antigravity model families. See the [changelog](CHANGELOG.md#080---2026-11-29).
+
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for bugs, ideas, and pull requests. Report vulnerabilities privately using the [security policy](SECURITY.md).
 
 ## License
 

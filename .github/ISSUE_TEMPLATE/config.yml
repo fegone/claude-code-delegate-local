@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/fegone/claude-code-delegate-local/discussions
+    about: Ask questions or share suggestions in the Ideas category.
+  - name: Report a vulnerability privately
+    url: https://github.com/fegone/claude-code-delegate-local/security/advisories/new
+    about: Send security reports through GitHub private vulnerability reporting.
