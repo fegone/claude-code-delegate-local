@@ -99,3 +99,25 @@ def test_explicit_url_keeps_provider_behavior(monkeypatch, model, path):
         url=CODE_URL + "/v1/messages", key="provider-key"))
     assert calls[0]["url"] == CODE_URL + "/v1/" + path
     assert calls[0]["headers"]["Authorization"] == "Bearer provider-key"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_anthropic_request_omits_private_protocol_metadata(monkeypatch, streaming):
+    _configure(monkeypatch, api="litellm")
+    monkeypatch.setattr(server, "DELEGATE_STREAMING", streaming)
+    request = httpx.Request("POST", LOCAL_URL)
+    if streaming:
+        response = httpx.Response(200, content=b"data: [DONE]\n\n", request=request)
+    else:
+        response = httpx.Response(200, json={}, request=request)
+    calls = _bifrost_client(response, monkeypatch)
+    tool = {"type": "tool_use", "id": "t1", "name": "read_file",
+            "input": {"_user_data": True}, "_input_truncated": False}
+    message = {"role": "assistant", "content": [tool], "_answered_model": "ornith"}
+    run_coro(server._call_backend([message], "sys", model="ornith"))
+    sent = calls[0]["json"]["messages"][0]
+    assert "_answered_model" not in sent
+    assert "_input_truncated" not in sent["content"][0]
+    assert sent["content"][0]["input"] == {"_user_data": True}
+    assert message["_answered_model"] == "ornith"
+    assert tool["_input_truncated"] is False

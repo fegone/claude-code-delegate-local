@@ -95,7 +95,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | Default LiteLLM endpoint. |
 | `DELEGATE_LOCAL_KEY` | Unset | Key sent as both bearer token and `x-api-key`. |
 | `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Default HTTP model alias. |
-| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Default alias for recognized coding agents. |
+| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias for recognized coding agents when `model` is omitted. |
 | `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Global Markdown agent directory. |
 | `DELEGATE_GATEWAY` | `litellm` | Select `litellm` or `bifrost`. |
 | `DELEGATE_GATEWAY_FILE` | Unset | Overrides the selector at startup. Use an owned regular file with mode `0600` containing `{"selector":"bifrost"}` or the equivalent for LiteLLM. |
@@ -105,6 +105,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_VK_CODE` | Unset | Virtual keys for the local and other model routes, respectively. |
 | `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` | 16384 | Output token cap on the local Bifrost route. |
 | `DELEGATE_PROVIDER_ALLOWED_HOSTS` | Unset | Comma-separated host allowlist for explicit provider calls. |
+| `DELEGATE_TOOL_PROFILE` | `full` | Tool catalog. Set to `async` to expose only the nine CLI job tools and `local_backend_status`. |
 | `DELEGATE_LOCAL_MAX_TURNS`, `DELEGATE_CLOUD_MAX_TURNS`, `DELEGATE_HARD_MAX_TURNS` | 25 / 60 / 150 | Automatic local and cloud turn budgets, then the hard ceiling. |
 | `DELEGATE_MAX_BATCH_SIZE` | 12 | Maximum tasks per HTTP batch. |
 | `DELEGATE_TURN_TIMEOUT`, `DELEGATE_DISPATCH_TIMEOUT` | 1800 / 3600 | Per-call and dispatch time budgets in seconds. |
@@ -112,12 +113,12 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Batch queue allowance and progress heartbeat, in seconds. |
 | `DELEGATE_CONCURRENCY_DEFAULT` | 4 | HTTP pool size when no model bucket matches. |
 | `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Shared HTTP slots, lock directory, and retry interval in seconds. |
-| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 1 / 10 | Enable HTTP failover and set fallback slot wait in seconds. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Opt into HTTP failover for omitted models and set fallback slot wait in seconds. |
 | `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Enable HTTP streaming and cache markers for supported models. |
 | `DELEGATE_RESEND_REASONING` | `auto` | Replay reasoning for DeepSeek in auto mode. Use `always` or `never` to override. |
 | `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Completion nudges and retained recent tool results. |
 | `DELEGATE_MAX_READ_FILE_BYTES`, `DELEGATE_MAX_WRITE_BYTES` | 64 MiB / 8 MiB | File size limits for the HTTP agent tools. |
-| `DELEGATE_ALLOW_PATH_ESCAPE`, `DELEGATE_RUN_BASH` | 0 / 1 | Allow file tools outside the workdir and enable shell execution, respectively. |
+| `DELEGATE_RUN_BASH` | 1 | Enables shell execution for HTTP agents. |
 | `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Local and cloud shell timeouts and the hard cap, in seconds. |
 | `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / unset | Maximum concurrent shell calls and extra child environment variables, comma-separated. |
 | `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Dispatch logging, log path, and rotation threshold. |
@@ -161,7 +162,9 @@ Set these variables in the Claude Code MCP environment.
 | `poll_dsh` | Fetch DeepSeek Harness job status and output by ID. |
 | `cancel_dsh` | Cancel a queued or running DeepSeek Harness job owned by this server. |
 
-The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults are 25 local turns and 60 cloud turns, with a hard ceiling of 150. `delegate_batch` accepts up to 12 tasks by default and caps each final response at 900 characters unless you pass `full=True`.
+The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults are 25 local turns and 60 cloud turns, with a hard ceiling of 150. `delegate_batch` accepts up to 12 tasks by default and caps each final response at 900 characters unless you pass `full=True`. Pass `full=True` to include per-task telemetry and nudge replies.
+
+HTTP agent shell calls always rerun. File writes and shell calls invalidate cached reads. Provider requests omit internal message metadata.
 
 ## Backends and model families
 
@@ -174,7 +177,7 @@ The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults 
 
 1. Call `submit_codex`, `submit_gemini`, or `submit_dsh` with a list of task objects. A successful submission returns job IDs and a `watch` command while jobs are queued or running.
 2. Run that command with Claude Code's Monitor tool or background Bash. The watcher reads local job snapshots and prints a line as each job finishes. The MCP server itself sends no completion notification.
-3. Use the corresponding `poll_*` for details and `cancel_*` to stop jobs owned by the current server. Review the work and run the project's checks before integrating it. A `done` status reports successful execution.
+3. The Monitor line includes the final status, elapsed time, and result preview. Poll with `full=True` only when the preview says `[trunc]`. Use `cancel_*` to stop jobs owned by the current server. Review the work and run the project checks before integrating it.
 
 Each object includes `task` and can set `workdir` and `timeout_s`. The default workdir is `.`. Codex accepts `model`, `effort`, and `sandbox` (`workspace-write` by default). Antigravity accepts `family` and `effort`. dsh requires `model`.
 
@@ -183,15 +186,15 @@ delegate-wait cx-example gm-example dsh-example
 delegate-wait --all --fail-fast --timeout 1800 --tag docs-refresh --expect 2
 ```
 
-Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fresh tag for each submission. Tasks in one submission can share a tag, and recently persisted tags are refused on reuse across submissions. Start the tag watcher in the same turn as submission with `--expect` set to the number of jobs you expect. Tag mode discovers at least that many matching jobs within the lookback window, which defaults to 10 minutes. Use the same state directory and lookback settings in the watcher and server.
+Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fresh tag for each submission. Tasks in one submission can share a tag, and recently persisted tags are refused on reuse across submissions. Use the ID-based watcher returned by submit to follow exactly that batch. Manual tag mode discovers at least `--expect` matching jobs within the lookback window, which defaults to 10 minutes. Use the same state directory and lookback settings in the watcher and server.
 
-`--all` holds output until all jobs finish. Add `--fail-fast` with `--all` to emit the first detected failure and exit without cancelling jobs. Text lines include a sanitized preview capped at 450 characters plus `[trunc]` when shortened. `--json` prints one object per line. Exit codes are 0 for all done, 1 for an unsuccessful terminal job, 2 if jobs are still missing after 30 seconds, and 3 when the watcher times out first. An exited owner can be reported as `lost`.
+`--all` holds output until all jobs finish. Add `--fail-fast` with `--all` to emit the first detected failure and exit without cancelling jobs. Text lines include a sanitized preview capped at 450 characters plus `[trunc]` when shortened. `--json` prints one object per line. Exit codes are 0 for all done, 1 for an unsuccessful terminal job, 2 if a job expires after consecutive missing scans (three for previously seen jobs, with a 30-second startup grace for undiscovered jobs), and 3 when the watcher times out first. An exited owner can be reported as `lost`.
 
-`poll_codex` shortens successful responses to 120 words and 900 characters before truncation notices. Use `full=True` for the 300-word and 4000-character limits. Codex failure text is capped at 4000 characters. Pollers expose persistence errors and truncation metadata when applicable.
+`poll_codex` shortens successful responses to 120 words and 900 characters before truncation notices. Use `full=True` for the 300-word and 4000-character limits. Codex failure text is capped at 4000 characters. Pollers expose persistence errors and truncation metadata when applicable. Use `full=True` for Codex account counters and effort justification, DSH concurrency limits, or short-run notices across all three pollers.
 
 ## Concurrency pools and failover
 
-HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. Configured failover chains can try another HTTP model on eligible failures or saturated pools. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains. Use `DELEGATE_FAILOVER=0` to disable HTTP failover.
+HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. An explicit `model` pins the alias. With `DELEGATE_FAILOVER=1` and `model` omitted, saturated HTTP pools can try another model before work begins. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains.
 
 Codex and dsh use shared global and per-project limits, with one concurrent job per checkout. Linked worktrees share the project limit. Use a separate worktree for each parallel editing task. Codex retries throttled async jobs up to three times and can temporarily reduce admission after repeated throttling. Antigravity has its own per-server queue and concurrency limits.
 
@@ -218,7 +221,7 @@ For HTTP routing, the prefixes `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax
 - Keep tasks scoped to a specific project directory and describe how to verify the result.
 - Keep prompts, files, context, and tags for cloud backends free of PHI, PII, and secrets. This is an operational rule. Workdir and sandbox checks do not inspect content for sensitive data.
 - Codex, Antigravity, and dsh reject workdirs that overlap any provider's default or overridden job state, including ancestors, descendants, and symlink targets. Codex and Antigravity also reject the filesystem root, the home directory, and protected home subdirectories.
-- The HTTP file tools confine paths to the workdir by default. The HTTP shell tool runs with the server user's permissions. Disable it with `DELEGATE_RUN_BASH=0` if you only need file tools. Explicit provider URLs must use HTTP(S). Without an allowlist, the URL guard blocks known metadata hosts and resolved link-local addresses.
+- The HTTP file tools confine paths to the workdir by default. The HTTP shell tool requires macOS Seatbelt. It uses private temp storage without network access, and review agents have read-only access to the checkout. Disable the shell with `DELEGATE_RUN_BASH=0`. Explicit provider URLs must use HTTP(S) and an allowlisted host. The default allowlist contains only loopback hosts.
 - Both Codex tools accept `context_file` under the workdir. Use a relative path to a readable regular UTF-8 file up to 64 KiB, with no symlink components or hard links. Its contents go into the prompt. Codex appends its standard socket instruction unless `preset="none"` or the task already contains the word `sockets`.
 
 ## Further reading

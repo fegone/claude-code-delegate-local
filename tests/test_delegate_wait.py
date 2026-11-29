@@ -255,9 +255,9 @@ def test_watch_fields():
     from delegate_state import watch_fields
 
     assert watch_fields(['cx-a', 'gm-b c']) == {'watch': "delegate-wait cx-a 'gm-b c'"}
-    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': 'delegate-wait --tag batch --expect 1'}
+    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': 'delegate-wait cx-a'}
     assert watch_fields(['cx-a'], tag='batch name', expect=3) == {
-        'watch': "delegate-wait --tag 'batch name' --expect 3"
+        'watch': 'delegate-wait cx-a'
     }
 
 
@@ -277,3 +277,10 @@ def test_tag_recently_used_matches_watcher_state_and_lookback(tmp_path, monkeypa
     for invalid in ('', '-1', 'nan', 'inf', 'invalid'):
         monkeypatch.setenv('DELEGATE_WAIT_TAG_LOOKBACK_S', invalid)
         assert tag_recently_used('batch')
+
+
+def test_completion_line_marks_truncation_recorded_in_snapshot(tmp_path, monkeypatch, capsys):
+    import delegate_wait as w
+    jid, _ = state(tmp_path, monkeypatch, truncated=True)
+    assert w.main([jid]) == 0
+    assert capsys.readouterr().out.strip().endswith("hello world [trunc]")

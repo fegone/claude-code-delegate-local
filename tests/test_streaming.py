@@ -83,7 +83,7 @@ def test_anthropic_error_event():
         run(server._consume_anthropic_stream(FakeStream(lines)))
         raise AssertionError("expected BackendStreamError")
     except server.BackendStreamError as e:
-        assert "Overloaded" in str(e)
+        assert str(e) == "backend_stream_error"
     print("PASS anthropic error event -> BackendStreamError")
 
 
@@ -140,7 +140,7 @@ def test_openai_error_event():
         run(server._consume_openai_stream(FakeStream(lines)))
         raise AssertionError("expected BackendStreamError")
     except server.BackendStreamError as e:
-        assert "boom" in str(e)
+        assert str(e) == "backend_stream_error"
     print("PASS openai error event -> BackendStreamError")
 
 

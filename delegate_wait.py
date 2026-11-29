@@ -5,11 +5,13 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 
 from delegate_state import TERMINAL, provider_state_dir, remote_jobs, safe_text, safe_output, tag_lookback_seconds
 
 UNKNOWN_GRACE_S = 30
+MISSING_SCANS = 3
 
 
 def read_jobs(ids=None, since=None) -> dict:
@@ -26,6 +28,8 @@ def format_job(job: dict) -> str:
     preview = safe_text(job.get('final_response') or job.get('error') or '', 451)
     if len(preview) > 450:
         preview = preview[:450].rstrip() + ' [trunc]'
+    elif job.get('truncated') and not preview.endswith('[trunc]'):
+        preview = f"{preview} [trunc]".lstrip()
     line = (f"{field(job['id'])} {field(str(job['status']).upper())} ({field(job.get('model') or '-')}, "
             f"{field(format(job.get('elapsed_s', 0), '.1f'))}s)")
     if job.get('failure_kind'):
@@ -75,23 +79,30 @@ def main(argv=None) -> int:
     since = None
     if args.tag is not None:
         since = time.time() - tag_lookback_seconds()
-    seen, done = set(), {}
+    seen, done, missing, expired = set(), {}, {}, set()
 
     def emit(job):
         print(json.dumps(safe_output(job), ensure_ascii=False) if args.as_json else format_job(job), flush=True)
 
     while True:
         if ids:
-            jobs = read_jobs([j for j in ids if j not in done])
+            jobs = read_jobs([j for j in ids if j not in done and j not in expired])
         else:
             jobs = {jid: job for jid, job in read_jobs(since=since).items() if job.get('tag') == args.tag}
             if len(jobs) >= args.expect:
                 ids = list(jobs)
+        elapsed = time.monotonic() - started
         for jid in ids:
-            if jid in done:
+            if jid in done or jid in expired:
                 continue
             job = jobs.get(jid)
-            if job is not None:
+            if job is None:
+                missing[jid] = missing.get(jid, 0) + 1
+                if missing[jid] >= MISSING_SCANS and (jid in seen or elapsed >= UNKNOWN_GRACE_S):
+                    print(f"{safe_text(jid, 256)} missing after {missing[jid]} scans", file=sys.stderr)
+                    expired.add(jid)
+            else:
+                missing.pop(jid, None)
                 seen.add(jid)
                 if job['status'] in TERMINAL:
                     if args.wait_all and args.fail_fast and job['status'] != 'done':
@@ -100,17 +111,17 @@ def main(argv=None) -> int:
                     done[jid] = job
                     if not args.wait_all:
                         emit(job)
-        if ids and len(done) == len(ids):
+        if ids and len(done) + len(expired) == len(ids):
             if args.wait_all:
                 for jid in ids:
-                    emit(done[jid])
-            return int(any(j['status'] != 'done' for j in done.values()))
-        elapsed = time.monotonic() - started
+                    if jid in done:
+                        emit(done[jid])
+            return 2 if expired else int(any(j['status'] != 'done' for j in done.values()))
         if args.timeout is not None and elapsed >= args.timeout:
             return 3
-        unknown = not ids or any(j not in seen for j in ids)
-        if elapsed >= UNKNOWN_GRACE_S and unknown:
+        if elapsed >= UNKNOWN_GRACE_S and not ids:
             return 2
+        unknown = elapsed < UNKNOWN_GRACE_S and (not ids or any(j not in seen for j in ids))
         delay = interval
         if args.timeout is not None:
             delay = min(delay, max(0, args.timeout - elapsed))

@@ -107,13 +107,15 @@ def test_dsh_disabled_without_launcher(monkeypatch):
 
 def test_failover_switch(monkeypatch):
     monkeypatch.delenv("DELEGATE_FAILOVER", raising=False)
+    assert server._failover_candidates("glm-coding-plan") == []
+    monkeypatch.setenv("DELEGATE_FAILOVER", "1")
     assert server._failover_candidates("glm-coding-plan")
     for off in ("0", "false", "off"):
         monkeypatch.setenv("DELEGATE_FAILOVER", off)
         assert server._failover_candidates("glm-coding-plan") == []
 
 
-def test_failover_off_fails_on_requested_model_and_on_reports_both(monkeypatch):
+def test_failover_requires_opt_in_and_an_omitted_model(monkeypatch):
     from contextlib import asynccontextmanager
 
     entered = []
@@ -131,13 +133,18 @@ def test_failover_off_fails_on_requested_model_and_on_reports_both(monkeypatch):
     monkeypatch.setattr(server, "_cross_process_slot", slot)
     monkeypatch.setattr(server, "_delegate_one_impl", impl)
     monkeypatch.setattr(server, "_log_dispatch", lambda *a, **k: None)
+    monkeypatch.setattr(server, "CODING_MODEL", "glm-coding-plan")
 
     monkeypatch.setenv("DELEGATE_FAILOVER", "0")
-    out = asyncio.run(server._dispatch_bounded("a", "t", model="glm-coding-plan"))
+    out = asyncio.run(server._dispatch_bounded("coder", "t"))
     assert out["success"] is False and out["failover_tried"] == [] and len(entered) == 1
 
     entered.clear()
     monkeypatch.setenv("DELEGATE_FAILOVER", "1")
-    out = asyncio.run(server._dispatch_bounded("a", "t", model="glm-coding-plan"))
+    out = asyncio.run(server._dispatch_bounded("coder", "t", model="glm-coding-plan"))
+    assert out["success"] is False and out["failover_tried"] == [] and len(entered) == 1
+
+    entered.clear()
+    out = asyncio.run(server._dispatch_bounded("coder", "t"))
     assert out["success"] and out["requested_model"] == "glm-coding-plan"
     assert out["model_used"] != "glm-coding-plan" and "served by" in out["failover_note"]

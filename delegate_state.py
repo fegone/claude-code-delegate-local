@@ -123,8 +123,6 @@ def workdir_forbidden(workdir, extra=()) -> bool:
 
 def watch_fields(ids, tag=None, expect=None) -> dict:
     args = list(ids)
-    if tag is not None:
-        args = ['--tag', tag, '--expect', str(expect or len(args))]
     return {'watch': shlex.join(['delegate-wait', *args])}
 
 

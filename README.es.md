@@ -95,7 +95,7 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | Endpoint de LiteLLM. |
 | `DELEGATE_LOCAL_KEY` | Sin configurar | Clave enviada como token Bearer y como `x-api-key`. |
 | `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Alias HTTP predeterminado. |
-| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias predeterminado para los agentes de programación reconocidos. |
+| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias para los agentes de programación reconocidos cuando se omite `model`. |
 | `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Directorio global de agentes Markdown. |
 | `DELEGATE_GATEWAY` | `litellm` | Selecciona `litellm` o `bifrost`. |
 | `DELEGATE_GATEWAY_FILE` | Sin configurar | Reemplaza el selector al iniciar. Usa un archivo regular de tu propiedad con modo `0600` y contenido `{"selector":"bifrost"}` o su equivalente para LiteLLM. |
@@ -105,6 +105,7 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_VK_CODE` | Sin configurar | Claves virtuales para la ruta local y la de los demás modelos, respectivamente. |
 | `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` | 16384 | Tope de tokens de salida en la ruta local de Bifrost. |
 | `DELEGATE_PROVIDER_ALLOWED_HOSTS` | Sin configurar | Lista de hosts permitidos para llamadas explícitas, separados por comas. |
+| `DELEGATE_TOOL_PROFILE` | `full` | Catálogo de herramientas. Usa `async` para exponer solo las nueve herramientas de tareas CLI y `local_backend_status`. |
 | `DELEGATE_LOCAL_MAX_TURNS`, `DELEGATE_CLOUD_MAX_TURNS`, `DELEGATE_HARD_MAX_TURNS` | 25 / 60 / 150 | Presupuestos automáticos de turnos para modelos locales y de nube, seguidos del tope absoluto. |
 | `DELEGATE_MAX_BATCH_SIZE` | 12 | Máximo de tareas por lote HTTP. |
 | `DELEGATE_TURN_TIMEOUT`, `DELEGATE_DISPATCH_TIMEOUT` | 1800 / 3600 | Límites de tiempo por llamada y por ejecución, en segundos. |
@@ -112,12 +113,12 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Margen de cola y frecuencia de avisos de progreso del lote, en segundos. |
 | `DELEGATE_CONCURRENCY_DEFAULT` | 4 | Tamaño del grupo HTTP cuando el modelo no coincide con un grupo específico. |
 | `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Cupos HTTP compartidos, directorio de bloqueos e intervalo de reintento en segundos. |
-| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 1 / 10 | Activa el modelo HTTP de respaldo y fija la espera de cupo en segundos. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Activa el respaldo HTTP al omitir `model` y fija la espera de cupo en segundos. |
 | `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Activa el streaming HTTP y los marcadores de caché en los modelos compatibles. |
 | `DELEGATE_RESEND_REASONING` | `auto` | Reenvía el razonamiento para DeepSeek en modo automático. Usa `always` o `never` para cambiarlo. |
 | `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Recordatorios de finalización y cantidad de resultados recientes de herramientas que se conservan. |
 | `DELEGATE_MAX_READ_FILE_BYTES`, `DELEGATE_MAX_WRITE_BYTES` | 64 MiB / 8 MiB | Límites de tamaño de archivo para las herramientas del agente HTTP. |
-| `DELEGATE_ALLOW_PATH_ESCAPE`, `DELEGATE_RUN_BASH` | 0 / 1 | Permite el acceso a archivos fuera del directorio de trabajo y activa la ejecución de comandos, respectivamente. |
+| `DELEGATE_RUN_BASH` | 1 | Habilita la ejecución de comandos para los agentes HTTP. |
 | `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Plazos para comandos locales y de nube y tope absoluto, en segundos. |
 | `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / sin configurar | Máximo de comandos simultáneos y variables adicionales para procesos hijos, separadas por comas. |
 | `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Registro de ejecuciones, ruta del registro y umbral de rotación. |
@@ -161,7 +162,9 @@ Define estas variables en el entorno MCP de Claude Code.
 | `poll_dsh` | Consulta el estado y la salida de las tareas de DeepSeek Harness por identificador. |
 | `cancel_dsh` | Cancela una tarea de DeepSeek Harness en cola o en ejecución que pertenece a este servidor. |
 
-Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el límite automáticamente. Los valores predeterminados son 25 turnos para modelos locales y 60 para modelos en la nube, con un tope absoluto de 150. `delegate_batch` acepta hasta 12 tareas de forma predeterminada y limita cada respuesta final a 900 caracteres, salvo que indiques `full=True`.
+Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el límite automáticamente. Los valores predeterminados son 25 turnos para modelos locales y 60 para modelos en la nube, con un tope absoluto de 150. `delegate_batch` acepta hasta 12 tareas de forma predeterminada y limita cada respuesta final a 900 caracteres, salvo que indiques `full=True`. Usa `full=True` para incluir las métricas y las respuestas a repreguntas de cada tarea.
+
+Los agentes HTTP vuelven a ejecutar cada comando. Las escrituras y los comandos invalidan las lecturas en caché. Las solicitudes al proveedor omiten los metadatos internos de los mensajes.
 
 ## Backends y familias de modelos
 
@@ -174,7 +177,7 @@ Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el lími
 
 1. Llama a `submit_codex`, `submit_gemini` o `submit_dsh` con una lista de objetos de tarea. Si el envío se acepta, la llamada devuelve los identificadores y un comando `watch` mientras las tareas quedan en cola o en ejecución.
 2. Ejecuta ese comando con la herramienta Monitor de Claude Code o con Bash en segundo plano. El monitor lee los archivos locales de estado e imprime una línea al terminar cada tarea. El servidor MCP por sí solo no envía avisos de finalización.
-3. Usa el `poll_*` correspondiente para consultar detalles y `cancel_*` para detener tareas del servidor actual. Revisa el trabajo y ejecuta las comprobaciones del proyecto antes de integrarlo. El estado `done` indica que la ejecución terminó correctamente.
+3. La línea del monitor incluye el estado final, el tiempo transcurrido y una vista previa del resultado. Consulta con `full=True` solo si la vista previa dice `[trunc]`. Usa `cancel_*` para detener tareas del servidor actual. Revisa el trabajo y ejecuta las comprobaciones del proyecto antes de integrarlo.
 
 Cada objeto incluye `task` y puede indicar `workdir` y `timeout_s`. El directorio predeterminado es `.`. Codex admite `model`, `effort` y `sandbox` (`workspace-write` de forma predeterminada). Antigravity admite `family` y `effort`. dsh requiere `model`.
 
@@ -187,11 +190,11 @@ Cada tarea admite una etiqueta opcional `tag` con el formato `[a-z0-9][a-z0-9-]{
 
 `--all` retiene la salida hasta que terminen todas las tareas. Agrega `--fail-fast` con `--all` para mostrar el primer fallo detectado y salir sin cancelar tareas. Las líneas de texto incluyen una vista previa depurada de hasta 450 caracteres y agregan `[trunc]` si se recortó. `--json` imprime un objeto por línea. Los códigos de salida son 0 si todas terminaron correctamente, 1 si alguna terminó sin éxito, 2 si todavía faltan tareas después de 30 segundos y 3 si vence primero el plazo del monitor. Si termina el proceso propietario, sus tareas pueden aparecer como `lost`.
 
-`poll_codex` recorta las respuestas exitosas a 120 palabras y 900 caracteres antes de agregar avisos de truncamiento. Usa `full=True` para aplicar los límites de 300 palabras y 4000 caracteres. El texto de error de Codex tiene un tope de 4000 caracteres. Las consultas muestran errores de persistencia y metadatos de truncamiento cuando corresponde.
+`poll_codex` recorta las respuestas exitosas a 120 palabras y 900 caracteres antes de agregar avisos de truncamiento. Usa `full=True` para aplicar los límites de 300 palabras y 4000 caracteres. El texto de error de Codex tiene un tope de 4000 caracteres. Las consultas muestran errores de persistencia y metadatos de truncamiento cuando corresponde. Usa `full=True` para ver los contadores de cuota y el motivo del esfuerzo de Codex, los límites de concurrencia de DSH o los avisos de ejecuciones breves de las tres CLI.
 
 ## Concurrencia y modelos de respaldo
 
-Las llamadas HTTP usan el grupo con el prefijo coincidente más largo. Todos los alias `glm-*` comparten seis cupos. `deepseek-v4-flash*`, `qwen-3-8-max*` y `ornith*` tienen seis cupos por grupo y `local-*` tiene dos. Usa `DELEGATE_CONCURRENCY_<BUCKET>` para cambiar un límite, con letras mayúsculas y guiones bajos en lugar de signos. Las cadenas de respaldo configuradas pueden probar otro modelo HTTP ante un error elegible o un grupo saturado. `local-*`, `ornith*`, `codex*` y `gpt-*` quedan fuera de esas cadenas. Usa `DELEGATE_FAILOVER=0` para desactivar el respaldo HTTP.
+Las llamadas HTTP usan el grupo con el prefijo coincidente más largo. Todos los alias `glm-*` comparten seis cupos. `deepseek-v4-flash*`, `qwen-3-8-max*` y `ornith*` tienen seis cupos por grupo y `local-*` tiene dos. Usa `DELEGATE_CONCURRENCY_<BUCKET>` para cambiar un límite, con letras mayúsculas y guiones bajos en lugar de signos. Un `model` explícito fija el alias. Con `DELEGATE_FAILOVER=1` y `model` omitido, un grupo saturado puede probar otro modelo antes de empezar. `local-*`, `ornith*`, `codex*` y `gpt-*` quedan fuera de esas cadenas.
 
 Codex y dsh tienen límites compartidos globales y por proyecto, con una tarea concurrente por copia de trabajo. Los worktrees vinculados comparten el límite por proyecto. Usa un worktree separado para cada tarea de edición en paralelo. Codex reintenta hasta tres veces las tareas asíncronas limitadas por tasa y puede reducir temporalmente la admisión tras varios incidentes. Antigravity tiene límites propios de cola y concurrencia por servidor.
 

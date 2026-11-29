@@ -106,3 +106,17 @@ async def isolated_provider_state(tmp_path, monkeypatch, state_home_guard):
     for rt in server._codex_rt.values():
         for lock in rt.get('locks') or []:
             lock.close()
+
+
+
+@pytest.fixture
+def shell_runtime(tmp_path, monkeypatch):
+    """Run shell plumbing tests when the host cannot start a nested Seatbelt profile."""
+    import gemini_jobs
+
+    if gemini_jobs.sandbox_available():
+        return
+    launcher = tmp_path / "sandbox-shim"
+    launcher.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+    launcher.chmod(0o700)
+    monkeypatch.setattr(gemini_jobs, "SANDBOX_EXEC", str(launcher))

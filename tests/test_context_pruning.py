@@ -405,3 +405,40 @@ def test_relectura_post_eviccion_se_reejecuta(tmp_path):
         "el contenido real debía llegar al modelo DOS veces (antes y después de la evicción)"
     )
     assert any("ya esta en tu contexto" in v for v in vistos), "el dedup F3 sigue vivo"
+
+
+async def test_mutations_invalidate_reads_and_commands_always_rerun(tmp_path, monkeypatch, shell_runtime):
+    import server
+
+    path = tmp_path / "f.txt"
+    path.write_text("before")
+    read = ("read_file", {"path": "f.txt"})
+    test = ("run_bash", {"command": "cat f.txt"})
+    steps = iter([
+        read, read,
+        ("write_file", {"path": "f.txt", "content": "edited"}),
+        read, test, read,
+        ("run_bash", {"command": "printf shell > f.txt; false"}),
+        read, test, test,
+    ])
+    outputs = []
+
+    async def backend(messages, *args, **kwargs):
+        last = messages[-1]["content"]
+        if isinstance(last, list) and last[0]["type"] == "tool_result":
+            outputs.append(last[0]["content"])
+        step = next(steps, None)
+        if step is None:
+            return {"content": [{"type": "text", "text": "Finished."}], "stop_reason": "end_turn"}
+        name, args = step
+        return {"content": [{"type": "tool_use", "id": f"t{len(outputs)}",
+                             "name": name, "input": args}], "stop_reason": "tool_use"}
+
+    monkeypatch.setattr(server, "_load_agent", lambda *_: ({}, "body", "global"))
+    monkeypatch.setattr(server, "_call_backend", backend)
+    result = await server._delegate_one_impl("coder", "Read and edit", workdir=str(tmp_path), max_turns=20)
+    assert result["deduped_calls"] == 1
+    assert result["bash_calls"] == 4
+    assert "before" in outputs[0]
+    assert all("edited" in outputs[i] for i in (3, 4, 5))
+    assert all("shell" in outputs[i] for i in (7, 8, 9))

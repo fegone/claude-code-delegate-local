@@ -24,29 +24,29 @@ def pytest_pyfunc_call(pyfuncitem):
 
 FAKE = r"""#!/bin/sh
 # fake agy: runs INSIDE sandbox-exec in the tests, so it must be plain sh (no venv python).
-task="$2"
+IFS= read -r request
 model=""
 while [ $# -gt 0 ]; do [ "$1" = "--model" ] && model="$2"; printf '%s\n' "$1" >> argv.txt; shift; done
 if [ -t 0 ]; then echo tty > tty.txt; fi
-case "$task" in
-OK*)
-  printf '{"conversation_id":"c-1","status":"SUCCESS","response":"hecho %s","duration_seconds":1.5,"num_turns":2,"usage":{"input_tokens":3,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":7}}\n' "$model" ;;
-FAIL*)
-  printf '{"status":"ERROR","response":"","error":"boom token=abc123secret"}\n'
+case "$request" in
+*'"content": "OK'*)
+  printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"hecho %s","duration_seconds":1.5,"num_turns":2,"usage":{"input_tokens":3,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":7}}}\n' "$model" ;;
+*'"content": "FAIL'*)
+  printf '{"event":"result","result":{"status":"ERROR","response":"","error":"boom token=abc123secret"}}\n'
   echo "Authorization: Bearer abcdefghijklmnop1234" >&2
   exit 1 ;;
-GARBAGE*)
+*'"content": "GARBAGE'*)
   echo "not json at all"
   printf 'trace sk-ABCDEFGHIJKLMNOP1234 here' >&2
   exit 2 ;;
-SLEEP*)
+*'"content": "SLEEP'*)
   sleep 300 >/dev/null 2>&1 &
   echo $! > child.pid
   sleep 300 ;;
-LEAVE*)
+*'"content": "LEAVE'*)
   sleep 300 >/dev/null 2>&1 &
   echo $! > child.pid
-  printf '{"conversation_id":"c","status":"SUCCESS","response":"ok","duration_seconds":0.1,"num_turns":1,"usage":{}}\n' ;;
+  printf '{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"ok","duration_seconds":0.1,"num_turns":1,"usage":{}}}\n' ;;
 esac
 """
 
@@ -98,10 +98,67 @@ async def test_success_parses_json_and_builds_argv(fake_agy, wd):
     assert r["conversation_id"] == "c-1" and r["usage"]["total_tokens"] == 7
     assert r["duration_s"] == 1.5 and r["exit_code"] == 0
     a = open(os.path.join(wd, "argv.txt")).read().split("\n")
-    assert not os.path.exists(os.path.join(wd, "tty.txt"))  # stdin is /dev/null
-    assert a[0] == "-p" and a[a.index("--output-format") + 1] == "json"
+    assert not os.path.exists(os.path.join(wd, "tty.txt"))
+    assert "OK crea algo" not in a
+    assert a[a.index("--input-format") + 1] == "stream-json"
+    assert a[a.index("--output-format") + 1] == "stream-json"
     assert "--sandbox" in a
     assert "--dangerously-skip-permissions" in a and a[a.index("--print-timeout") + 1] == "900s"
+
+
+async def test_prompt_is_private_stdin_and_stream_result_is_parsed(tmp_path, monkeypatch):
+    prompt = '-private "prompt"\nsecond line 😀'
+    launch_managed = getattr(gemini_jobs, "start_managed_process", None)
+
+    async def launch(*argv, stdin, **kwargs):
+        assert all("-private" not in arg for arg in argv)
+        assert argv[argv.index("--input-format") + 1] == "stream-json"
+        assert argv[argv.index("--output-format") + 1] == "stream-json"
+        assert stat.S_IMODE(os.fstat(stdin.fileno()).st_mode) == 0o600
+        return await launch_managed(
+            sys.executable, "-c",
+            'import json,sys; request=json.load(sys.stdin); assert request["event"] == "user"; '
+            'print(json.dumps({"event":"init"})); '
+            'print(json.dumps({"event":"result","result":{"status":"SUCCESS",'
+            '"response":request["message"]["content"]}}))',
+            stdin=stdin, **kwargs,
+        )
+
+    monkeypatch.setattr(gemini_jobs, "start_managed_process", launch, raising=False)
+    result = await gemini_jobs._run_agy_jailed(
+        "/fake/agy", prompt,
+        {"workdir": str(tmp_path), "agy_home": str(tmp_path), "model": "m", "effort": "low"},
+        2, "/fake/profile", None,
+    )
+    assert result["success"] is True and result["response"] == prompt
+
+
+def test_cleanup_never_signals_a_reaped_leaders_numeric_group(monkeypatch):
+    from types import SimpleNamespace
+
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda *args: signals.append(args))
+    gemini_jobs.kill_group(SimpleNamespace(pid=1234, returncode=0))
+    assert signals == []
+
+
+async def test_managed_group_cancellation_closes_output_and_kills_descendants(tmp_path):
+    proc = await gemini_jobs.start_managed_process(
+        "/bin/sh", "-c", 'sleep 30 & echo "$!"; wait',
+        stdout=asyncio.subprocess.PIPE, cwd=tmp_path,
+    )
+    try:
+        pid = int(await asyncio.wait_for(proc.stdout.readline(), 3))
+        gemini_jobs.kill_group(proc)
+        assert await asyncio.wait_for(proc.stdout.read(), 3) == b""
+        assert await asyncio.wait_for(proc.wait(), 3) == -9
+        for _ in range(40):
+            if not _alive(pid):
+                break
+            await asyncio.sleep(0.05)
+        assert not _alive(pid)
+    finally:
+        gemini_jobs.kill_group(proc)
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -214,7 +271,7 @@ def test_neon_only_exposes_supported_efforts(wd):
 async def test_submit_neon_defaults_to_medium(wd, monkeypatch):
     jobs = gemini_jobs.GeminiJobs()
     monkeypatch.setattr(gemini_jobs, "agy_bin", lambda: "/fake/agy")
-    monkeypatch.setattr(jobs, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(jobs, "ensure_loaded", lambda: True)
     monkeypatch.setattr(jobs, "_pump", lambda: None)
     monkeypatch.setattr(jobs, "save", lambda: None)
     result = await jobs.submit([{"task": "t", "workdir": wd, "family": "neon"}])
@@ -390,12 +447,12 @@ async def test_gate_refuses_without_allow_danger(fake_agy, wd, monkeypatch):
 
 async def test_runs_under_sandbox_exec(fake_agy, wd, monkeypatch):
     seen = {}
-    real = asyncio.create_subprocess_exec
+    real = gemini_jobs.start_managed_process
 
     async def spy(*cmd, **kw):
         seen["cmd"] = cmd
         return await real(*cmd, **kw)
-    monkeypatch.setattr(gemini_jobs.asyncio, "create_subprocess_exec", spy)
+    monkeypatch.setattr(gemini_jobs, "start_managed_process", spy)
     r = await _tool("delegate_to_gemini", "OK", wd)
     assert r["success"] is True
     assert seen["cmd"][0] == gemini_jobs.SANDBOX_EXEC and seen["cmd"][1] == "-f"
@@ -1042,7 +1099,7 @@ async def test_submit_tag_metadata_and_watch(wd, monkeypatch, second_tag):
         tasks[1]['tag'] = second_tag
     result = await gemini_jobs.JOBS.submit(tasks)
     ids = [job['id'] for job in result['jobs']]
-    expected = '--tag batch --expect 2' if second_tag == 'batch' else ' '.join(ids)
+    expected = ' '.join(ids)
     snapshot = read_jobs(ids)
     assert [snapshot[jid].get('tag') for jid in ids] == ['batch', second_tag]
     assert result['watch'] == 'delegate-wait ' + expected
@@ -1060,7 +1117,7 @@ async def test_submit_tag_reuse_across_calls(wd, monkeypatch, age):
     tagged = {'task': 'OK', 'workdir': wd, 'tag': 'batch'}
     untagged = {'task': 'OK', 'workdir': wd}
     first = await jobs.submit([tagged, tagged])
-    assert first['watch'] == 'delegate-wait --tag batch --expect 2'
+    assert first['watch'] == 'delegate-wait ' + ' '.join(job['id'] for job in first['jobs'])
     ids = {job['id'] for job in first['jobs']}
     if age:
         for jid in ids:

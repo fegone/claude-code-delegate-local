@@ -26,8 +26,7 @@ import time
 import uuid
 from collections import deque
 
-from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, owner_alive, tag_recently_used, valid_tag, watch_fields
-from gemini_jobs import redact
+from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, read_json, owner_alive, tag_recently_used, valid_tag, watch_fields
 
 MAX_TIMEOUT_S = 7200
 DEFAULT_TIMEOUT_S = 2400
@@ -259,9 +258,17 @@ def _killpg(pid: int | None, sig=signal.SIGTERM) -> None:
 
 
 def _lost_error(rc: int | None, stderr: bytes | None) -> str:
-    """launcher.pid never appeared: say why (dsh-herdr.sh prints its reason on stderr)."""
-    tail = redact((stderr or b"")[-500:].decode("utf-8", "replace")).strip()[-300:]
-    return f"launcher.pid no apareció; run lost (launcher rc={rc})" + (f": {tail}" if tail else "")
+    """Identify known launcher errors without returning launcher output."""
+    reason = " (herdr server not reachable)" if b"herdr server not reachable" in (stderr or b"") else ""
+    return f"launcher.pid no apareció; run lost (launcher rc={rc})" + reason
+
+
+async def _wait_with_stderr(proc):
+    tail = b""
+    while chunk := await proc.stderr.read(65536):
+        tail = (tail + chunk)[-500:]
+    await proc.wait()
+    return tail
 
 
 class DshJobs:
@@ -273,6 +280,7 @@ class DshJobs:
         self.sid = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.owner_fh = None
         self.ticker: asyncio.Task | None = None
+        self.saved_snapshot: tuple | None = None
 
     # ── caps / locks ──────────────────────────────────────────────────────────────
     def caps(self) -> tuple[int, int]:
@@ -334,7 +342,7 @@ class DshJobs:
     def state_file(self) -> str:
         return str(state_dir() / f"jobs.{self.sid}.json")
 
-    def save(self) -> None:
+    def save(self) -> bool:
         try:
             fin = sorted((j for j in self.jobs.values() if j["status"] in TERMINAL),
                          key=lambda j: j.get("finished_at") or 0)
@@ -343,25 +351,36 @@ class DshJobs:
                 self.rt.pop(j["id"], None)
             for j in self.jobs.values():
                 j.update(metadata(j, truncate_words))
+            visible = (self.visible_job(j) for j in self.jobs.values())
             data = {"v": 1, "server": {"sid": self.sid, "pid": os.getpid(), "saved_at": time.time()},
-                    "jobs": {jid: {k: (truncate_words(j.get(k)) if k == "final_response" else j.get(k))
-                                   for k in PUBLIC_FIELDS} for jid, j in self.jobs.items()}}
-            write_json_atomic(self.state_file(), data)
+                    "jobs": {j["id"]: {k: (truncate_words(j.get(k)) if k == "final_response" else j.get(k))
+                                       for k in PUBLIC_FIELDS} for j in visible}}
+            path = self.state_file()
+            snapshot = (path, data["jobs"])
+            if snapshot != self.saved_snapshot or not os.path.exists(path):
+                write_json_atomic(path, data)
+                self.saved_snapshot = snapshot
+            for job in self.jobs.values():
+                job.pop("persist_error", None)
+            return True
         except OSError as e:
             persist_failed(self.jobs, "dsh", e)
+            return False
 
-    def ensure_loaded(self) -> None:
+    def ensure_loaded(self) -> bool:
         """Take our liveness lock; adopt job files of DEAD sessions (owner lock free) marking
         queued/running as `lost`. Live sessions' files are never touched."""
-        if self.loaded:
-            return
-        self.loaded = True
+        if self.loaded and self.owner_fh is not None and not self.owner_fh.closed:
+            return True
+        self.loaded = False
         try:
             base = state_dir()
             self.owner_fh = _flock_try(base / f"owner.{self.sid}.lock")
         except OSError:
-            return
-        changed = False
+            return False
+        if self.owner_fh is None:
+            return False
+        self.loaded = True
         for f in sorted(base.glob("jobs.*.json")):
             sid = f.name[len("jobs."):-len(".json")]
             if sid == self.sid:
@@ -374,10 +393,10 @@ class DshJobs:
                 continue  # owner alive
             try:
                 try:
-                    prev = json.loads(f.read_text())
+                    prev = read_json(f)
                     raw = prev["jobs"] if isinstance(prev.get("jobs"), dict) else {}
                 except (OSError, ValueError, AttributeError, KeyError):
-                    raw = {}
+                    continue
                 for jid, rj in raw.items():
                     if not isinstance(rj, dict) or not isinstance(jid, str) or jid in self.jobs:
                         continue
@@ -388,16 +407,15 @@ class DshJobs:
                     elif j["status"] not in TERMINAL:
                         continue
                     self.jobs[jid] = j
-                    changed = True
-                try:
-                    f.unlink()
-                    (base / f"owner.{sid}.lock").unlink()
-                except OSError:
-                    pass
+                if self.save():
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
             finally:
                 lk.close()
-        if changed:
-            self.save()
+
+        return True
 
     def recover(self, j: dict) -> None:
         pid = j.get("pid")
@@ -439,6 +457,11 @@ class DshJobs:
         return out
 
     # ── view ─────────────────────────────────────────────────────────────────────
+    def visible_job(self, j: dict) -> dict:
+        if j["status"] in TERMINAL and self.rt.get(j["id"], {}).get("locks"):
+            return {**j, "status": "running", "finished_at": None}
+        return j
+
     def view(self, j: dict) -> dict:
         now = time.time()
         v = {k: j.get(k) for k in ("id", "status", "model", "workdir", "task_preview", "error",
@@ -491,9 +514,10 @@ class DshJobs:
     async def submit(self, tasks) -> dict:
         if (off := disabled()):
             return off
-        self.ensure_loaded()
         if not isinstance(tasks, list) or not tasks:
             return {"success": False, "error": "tasks debe ser una lista no vacía"}
+        if not self.ensure_loaded():
+            return {"success": False, "error": "dsh_owner_lock_unavailable"}
         planned, errors = [], []
         for i, t in enumerate(tasks):
             p, err = self.validate(t)
@@ -547,11 +571,12 @@ class DshJobs:
         self.pump()
         for e in out:
             e["status"] = self.jobs[e["id"]]["status"]
-        self.save()
-        tags = {p.get("tag") for p in planned}
-        tag = tags.pop() if len(tags) == 1 else None
-        return {"jobs": out, "max_concurrent": CFG.max_concurrent,
-                "max_per_project": CFG.max_per_project, **watch_fields((e["id"] for e in out), tag=tag)}
+        saved = self.save()
+        result = {"jobs": out, "max_concurrent": CFG.max_concurrent,
+                  "max_per_project": CFG.max_per_project, **watch_fields(e["id"] for e in out)}
+        if not saved:
+            result.update(success=False, error="dsh_snapshot_unavailable")
+        return result
 
     # ── scheduling ─────────────────────────────────────────────────────────────────
     def start(self, jid: str, locks: list) -> None:
@@ -569,9 +594,13 @@ class DshJobs:
         unknown_run = (rt.get("proc") is not None and not rt.get("launcher_identity")
                        and not rt.get("teardown_confirmed"))
         if rt.get("teardown_pending") or unknown_run or self.launcher_alive(rt):
+            rt["slot_retained"] = True
+            if j["status"] in TERMINAL:
+                rt["terminal_outcome"] = (j["status"], j.get("error"), j.get("finished_at"))
             j.update(status="running", finished_at=None,
                      error="launcher teardown unconfirmed; slot retained")
             self.save()
+            self.ensure_ticker()
             return
         if j["status"] == "running":
             j["status"], j["error"], j["finished_at"] = "cancelled", "cancelled before the runner finished", time.time()
@@ -581,7 +610,30 @@ class DshJobs:
         self.save()
         self.pump()
 
+    def reconcile_slots(self) -> bool:
+        pending = False
+        for jid, rt in list(self.rt.items()):
+            if not rt.get("slot_retained") or not rt.get("locks"):
+                continue
+            j = self.jobs[jid]
+            try:
+                proc = rt.get("proc")
+                if ((proc is not None and getattr(proc, "returncode", None) is None) or self.launcher_alive(rt)
+                        or not j.get("out_dir") or self.run_processes(j, rt)):
+                    pending = True
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                pending = True
+                continue
+            status, error, finished = rt.pop("terminal_outcome", ("lost", "launcher exited after unconfirmed teardown", None))
+            j.update(status=status, finished_at=finished or time.time(), error=error)
+            rt.update(proc=None, task="", teardown_confirmed=True, teardown_pending=False, slot_retained=False)
+            _release(rt.pop("locks"))
+            self.save()
+        return pending
+
     def pump(self) -> None:
+        pending = self.reconcile_slots()
         try:
             self.caps()
         except DshLockError as e:
@@ -604,16 +656,20 @@ class DshJobs:
             self.queue.remove(jid)
             self.start(jid, locks)
             started = True
-        if self.queue and (self.ticker is None or self.ticker.done()):
+        if self.queue or pending:
+            self.ensure_ticker()
+        if started:
+            self.save()
+
+    def ensure_ticker(self) -> None:
+        if self.ticker is None or self.ticker.done():
             try:
                 self.ticker = asyncio.get_running_loop().create_task(self._tick())
             except RuntimeError:
                 pass
-        if started:
-            self.save()
 
     async def _tick(self) -> None:
-        while self.queue:
+        while self.queue or self.reconcile_slots():
             await asyncio.sleep(2)
             self.pump()
 
@@ -632,6 +688,7 @@ class DshJobs:
                "--timeout", str(j["timeout_s"]), "--wait-timeout", str(j["timeout_s"] + 30)]
         proc = None
         waiter_killed = False
+        communication = None
         try:
             await self.stagger()
             j["started_at"] = time.time()  # timeout counts from the real launch
@@ -647,7 +704,14 @@ class DshJobs:
             pid_deadline = time.monotonic() + LAUNCHER_PID_WAIT_S
             rt["pid_deadline"] = pid_deadline
             self.save()
-            communication = asyncio.create_task(proc.communicate())
+            communication = asyncio.create_task(_wait_with_stderr(proc))
+
+            async def read_stderr() -> bytes:
+                try:
+                    return await asyncio.wait_for(communication, timeout=TERM_WAIT_S + 1)
+                except TimeoutError:
+                    return b""
+
             rt["cancel_requested"] = rt.get("cancel_requested", False)
             deadline = time.monotonic() + j["timeout_s"] + CFG.kill_grace_s
             while True:
@@ -656,7 +720,7 @@ class DshJobs:
                     await self.stop_run(j, rt)
                     if rt.get("teardown_pending"):
                         return
-                    _, werr = await communication
+                    werr = await read_stderr()
                     j.update(status="lost", error=_lost_error(proc.returncode, werr))
                     return
                 if rt.get("launcher_identity") and not self.launcher_alive(rt):
@@ -672,21 +736,23 @@ class DshJobs:
                     await self.stop_run(j, rt)
                     if rt.get("teardown_pending"):
                         return
-                    await communication
+                    await read_stderr()
                     if rt.get("missing_launcher"):
                         status = "lost"
                     j.update(status=status, error="launcher.pid no apareció; run lost" if status == "lost" else status)
                     self.read_result(j, run_dir, force_status=status)
                     return
                 await asyncio.sleep(0.05)
-            _, err = await communication
-            self.read_result(j, run_dir, rc=proc.returncode, stderr=(err or b"")[-500:].decode("utf-8", "replace"),
-                             waiter_killed=waiter_killed)
+            await read_stderr()
+            self.read_result(j, run_dir, rc=proc.returncode, waiter_killed=waiter_killed)
         except asyncio.CancelledError:
             if proc is not None:
                 await self.stop_run(j, rt)
-                if not rt.get("teardown_pending"):
-                    await proc.wait()
+                if not rt.get("teardown_pending") and proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=TERM_WAIT_S + 1)
+                    except TimeoutError:
+                        rt["teardown_pending"] = True
             j["status"], j["error"] = "cancelled", "cancelled"
             raise
         except FileNotFoundError as e:
@@ -696,6 +762,9 @@ class DshJobs:
         finally:
             if proc is not None and not rt.get("teardown_confirmed"):
                 await self.teardown_processes(j, rt)
+            if communication is not None and not communication.done():
+                communication.cancel()
+                await asyncio.gather(communication, return_exceptions=True)
             j["finished_at"] = time.time()
             rt["task"] = ""
             try:
@@ -864,7 +933,7 @@ class DshJobs:
         await self.teardown_processes(j, rt)
 
     def read_result(self, j: dict, run_dir: pathlib.Path, rc: int | None = None,
-                    stderr: str = "", force_status: str | None = None, waiter_killed: bool = False) -> None:
+                    force_status: str | None = None, waiter_killed: bool = False) -> None:
         j["exit_code"] = rc
         res = None
         try:
@@ -875,8 +944,7 @@ class DshJobs:
             if force_status:
                 return
             j["status"] = "failed"
-            j["error"] = (f"launcher salió con rc={rc} y sin result.json"
-                          + (f": {redact(stderr.strip())[-300:]}" if stderr.strip() else ""))
+            j["error"] = f"launcher salió con rc={rc} y sin result.json"
             return
         j["final_response"] = res.get("summary") if isinstance(res.get("summary"), str) else None
         j["diff_stat"] = res.get("diff_stat") if isinstance(res.get("diff_stat"), (str, dict, list)) else None
@@ -901,8 +969,8 @@ class DshJobs:
         else:
             j["status"] = "failed"
             dsh_rc = res["rc"] if isinstance(res.get("rc"), int) else None
-            j["error"] = f"dsh status={st!r} dsh rc={dsh_rc}; launcher rc={rc}" + (
-                f": {redact(stderr.strip())[-300:]}" if stderr.strip() else "")
+            status = st if st in ("ok", "failed", "error", "lost") else "unknown"
+            j["error"] = f"dsh status={status!r} dsh rc={dsh_rc}; launcher rc={rc}"
 
     # ── poll / cancel ────────────────────────────────────────────────────────────────
     async def poll(self, ids) -> dict:
@@ -915,7 +983,7 @@ class DshJobs:
         out = []
         for jid in ids:
             j = self.jobs.get(jid) if isinstance(jid, str) else None
-            out.append(self.view(j) if j else (remote.get(jid) or {"id": jid, "status": "unknown"}))
+            out.append(self.view(self.visible_job(j)) if j else (remote.get(jid) or {"id": jid, "status": "unknown"}))
         return {"jobs": out, "max_concurrent": CFG.max_concurrent}
 
     async def cancel(self, jid) -> dict:

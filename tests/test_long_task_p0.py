@@ -127,55 +127,65 @@ def test_resolve_bash_timeout_clampea_el_arg_por_llamada():
 
 
 class _FakeProc:
-    """Proceso falso: communicate 'duerme' lo que el test quiera sin gastar reloj."""
+    """Model the pipes and exit status of a sandboxed shell."""
 
     def __init__(self, delay=0.0):
         self._delay = delay
-        self.returncode = 0
-
-    async def communicate(self):
-        await asyncio.sleep(self._delay)
-        return b"ok\n", b""
+        self.returncode = None
+        self.killed = False
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_data(b"ok\n")
+        self.stdout.feed_eof()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
+        self._waits = 0
 
     async def wait(self):
+        self._waits += 1
+        if self._waits == 1:
+            await asyncio.sleep(self._delay)
+        if self.returncode is None:
+            self.returncode = 0
         return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
 
 
 def _patch_spawn(monkeypatch, proc):
     async def fake_spawn(*a, **k):
         return proc
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_spawn)
+    monkeypatch.setattr(server._gemini_jobs, "start_managed_process", fake_spawn)
 
 
 def test_run_bash_con_timeout_largo_deja_terminar_la_suite(tmp_path, monkeypatch):
     """`sleep 130` (suite de 160-190s) con timeout 600 → exit 0. Antes: a los 120s
     moría el process group y el agente jamás podía verificar su trabajo."""
     monkeypatch.delenv("DELEGATE_RUN_BASH_TIMEOUT", raising=False)
-    kills = []
-    monkeypatch.setattr(server, "_kill_process_group", lambda p: kills.append(p))
-    _patch_spawn(monkeypatch, _FakeProc(delay=0.0))  # el 130s NO se duerme: mock
+    proc = _FakeProc(delay=0.0)
+    _patch_spawn(monkeypatch, proc)  # el 130s NO se duerme: mock
     out = _run(server._run_bash(str(tmp_path), "sleep 130", timeout=600))
     assert "exit_code: 0" in out, out
-    assert not kills
+    assert not proc.killed
 
 
 def test_run_bash_timeout_mata_el_proceso_y_lo_dice(tmp_path, monkeypatch):
     """El camino del timeout sigue intacto: wait_for cancela, se mata el process
     group y el mensaje enseña a re-emiter con `timeout` explícito."""
     monkeypatch.delenv("DELEGATE_RUN_BASH_TIMEOUT", raising=False)
-    kills = []
-    monkeypatch.setattr(server, "_kill_process_group", lambda p: kills.append(p))
-    _patch_spawn(monkeypatch, _FakeProc(delay=30.0))  # cancelado a los 1s por wait_for
+    proc = _FakeProc(delay=30.0)
+    _patch_spawn(monkeypatch, proc)  # cancelado a los 1s por wait_for
     t0 = time.monotonic()
     out = _run(server._run_bash(str(tmp_path), "sleep 130", timeout=1,
                                 default_timeout=120))
     assert time.monotonic() - t0 < 10, "no debía dormir 130 s reales"
     assert "command timeout (1s)" in out, out
-    assert kills, "debía matar el process group"
+    assert proc.killed, "debía matar el process group"
     assert "timeout" in out and "1800" in out, "el error debe enseñar el `timeout` por llamada"
 
 
-def test_el_timeout_por_llamada_llega_hasta_run_bash(tmp_path, monkeypatch):
+def test_el_timeout_por_llamada_llega_hasta_run_bash(tmp_path, monkeypatch, shell_runtime):
     """El arg `timeout` del schema atraviesa _execute_tool (ruta del loop agéntico)."""
     monkeypatch.delenv("DELEGATE_RUN_BASH_TIMEOUT", raising=False)
     out = _run(server._execute_tool(str(tmp_path), "run_bash",
