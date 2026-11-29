@@ -101,7 +101,7 @@ AGY_STATE_DIRS = ("annotations", "brain", "cache", "conversations", "implicit", 
 # /Library (whole), /Library/Keychains (system keychain) and /private/var/db (whole) were NOT needed.
 SYSTEM_READ_PATHS: tuple[str, ...] = ("/usr", "/bin", "/sbin", "/System", "/Library/Developer",
                                       "/opt/homebrew", "/private/etc", "/private/var/db/timezone",
-                                      "/private/var/folders", "/dev")
+                                      "/dev")
 EXTRA_READ_PATHS: tuple[str, ...] = ()
 EXTRA_WRITE_PATHS: tuple[str, ...] = ()
 # NOT denied: /usr/bin/security. Measured 2026-10-13: agy reads its Google OAuth token by exec'ing it
@@ -127,7 +127,8 @@ def _sb_path(p: str) -> str:
 
 def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ...] | None = None,
                   system_read: tuple[str, ...] | None = None, git_dirs: tuple[str, ...] = (),
-                  agy_home: str | None = None) -> str:
+                  agy_home: str | None = None, *, shell: bool = False, read_only: bool = False,
+                  protected: tuple[str, ...] = (), agy_binary: str | None = None) -> str:
     """Seatbelt profile. Last matching rule wins, so each allow follows the deny it carves out.
     Reads: deny-by-default for the whole filesystem; only SYSTEM_READ_PATHS, the workdir, ~/.gemini and Keychains.
     Writes: allow-list only (workdir, temp dirs, agy state paths, a few /dev nodes).
@@ -137,13 +138,13 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     Network is left open (agy must reach Google): documented residual risk."""
     home = os.path.realpath(home or os.path.expanduser("~"))
     wd = os.path.realpath(workdir)
-    if tmp_dirs is None:
-        tmp_dirs = tuple({os.path.realpath(d) for d in ("/tmp", "/private/var/folders",
-                                                        tempfile.gettempdir())})
+    tmp_dirs = tuple(os.path.realpath(path) for path in (tmp_dirs or ()))
+    keychains = () if shell else (os.path.join(home, "Library", "Keychains"),)
     ah = os.path.realpath(agy_home) if agy_home else None
+    launcher = os.path.realpath(agy_binary) if agy_binary else None
     L = ["(version 1)", "(allow default)", "; delegate-local gemini jail. Generated per run.",
          "(deny file-write*)", "(allow file-write*"]
-    for p in (wd, *tmp_dirs, *EXTRA_WRITE_PATHS, *([ah] if ah else [])):
+    for p in (*(() if read_only else (wd, *EXTRA_WRITE_PATHS)), *tmp_dirs, *([ah] if ah else [])):
         L.append(f'  (subpath "{_sb_path(p)}")')
     L += ['  (literal "/dev/null") (literal "/dev/dtracehelper") (literal "/dev/tty") (literal "/dev/ptmx")',
           '  (regex #"^/dev/ttys[0-9]+$")', ")",
@@ -152,8 +153,12 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     L.append(f'(deny file-write* (literal "{_sb_path(os.path.join(wd, ".git"))}") '
              f'(subpath "{_sb_path(os.path.join(wd, ".git"))}")')
     L.append(f'  (regex #"^{re.escape(wd)}/(.*/)?\\.git(/.*)?$"))')
-    for protected in state_directories(home=home):
-        L.append(f'(deny file-write* (subpath "{_sb_path(protected)}"))')
+    private_roots = state_directories(protected, home=home)
+    for private_root in private_roots:
+        L.append(f'(deny file-write* (subpath "{_sb_path(private_root)}"))')
+    if shell:
+        for temp in tmp_dirs:
+            L.append(f'(allow file-write* (subpath "{_sb_path(temp)}"))')
     L += [
           "; reads: deny the WHOLE filesystem, then allow back a short list (round 3: /Volumes held a",
           "; Time Machine copy of HOME). stat() works everywhere except HOME, /Users and /Volumes.",
@@ -169,12 +174,15 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     L.append(")")
     L.append(f'(deny file-read* (subpath "{_sb_path(home)}"))')  # HOME stays closed even under an allowed root
     L.append("(allow file-read*")
-    for p in (wd, *([ah] if ah else []), os.path.join(home, "Library", "Keychains"), *EXTRA_READ_PATHS, *git_dirs):
+    for p in (wd, *tmp_dirs, *([ah] if ah else []), *keychains, *EXTRA_READ_PATHS, *git_dirs):
         L.append(f'  (subpath "{_sb_path(p)}")')
     L.append(")")
+    if launcher:
+        # Script launchers must be reopened by their interpreter after exec.
+        L.append(f'(allow file-read* (literal "{_sb_path(launcher)}"))')
     # stat() of the parents of HOME and of the workdir so getcwd/realpath work (no listing, no contents)
     L.append("(allow file-read-metadata")
-    for base in (home, wd, *([ah] if ah else []), *git_dirs):
+    for base in (home, wd, *tmp_dirs, *([ah] if ah else []), *git_dirs, *([launcher] if launcher else [])):
         L.append(f'  (literal "{_sb_path(base)}")')
         parent = os.path.dirname(base)
         while parent and parent != "/":
@@ -190,9 +198,14 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     L.append("(allow file-read-metadata")
     # same bug for the private agy HOME and Keychains: read was allowed, metadata was not
     # (agy's run_command does mkdir -p on its bin dir and died with "file exists").
-    for p in (wd, *([ah] if ah else []), os.path.join(home, "Library", "Keychains"), *git_dirs):
+    for p in (wd, *tmp_dirs, *([ah] if ah else []), *keychains, *git_dirs):
         L.append(f'  (subpath "{_sb_path(p)}")')
     L.append(")")
+    for private_root in private_roots:
+        L.append(f'(deny file-read* (subpath "{_sb_path(private_root)}"))')
+    if shell:
+        for temp in tmp_dirs:
+            L.append(f'(allow file-read* (subpath "{_sb_path(temp)}"))')
     for e in DENIED_EXEC_LITERAL:
         L.append(f'(deny process-exec (literal "{e}"))')
     L.append("(deny process-exec")
@@ -202,6 +215,9 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     for m in DENIED_MACH:
         L.append(f'(deny mach-lookup (global-name "{m}"))')
     L += ["(deny process-info* (target others))", "(deny mach-priv-task-port)"]
+    if shell:
+        L += ["(deny network*)", "(deny mach-lookup)", "(deny signal (target others))",
+              '(deny process-exec (literal "/usr/bin/security"))']
     return "\n".join(L) + "\n"
 
 
@@ -431,17 +447,16 @@ async def preflight(profile_path: str, workdir: str, git_dirs: tuple[str, ...]) 
         try:
             proc = await asyncio.create_subprocess_exec(
                 SANDBOX_EXEC, "-f", profile_path, *argv, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
             try:
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=PREFLIGHT_TIMEOUT_S)
+                await collect_process_output(proc, timeout=PREFLIGHT_TIMEOUT_S)
             except asyncio.TimeoutError:
-                kill_group(proc)
                 return f"pre-flight del jail agotó {PREFLIGHT_TIMEOUT_S:.0f}s ({os.path.basename(argv[0])})"
         except OSError as e:
             return f"pre-flight del jail no pudo lanzarse: {e.__class__.__name__}"
         if proc.returncode != 0:
             return (f"el sandbox no puede acceder a {argv[-1]} ({os.path.basename(argv[0])}: "
-                    f"{err.decode('utf-8', 'replace').strip()[-120:]}). agy no se lanzó para no gastar tokens.")
+                    f"rc={proc.returncode}). agy no se lanzó para no gastar tokens.")
     return None
 
 
@@ -457,7 +472,7 @@ def agy_bin() -> str | None:
     """Resolve lazily so a missing agy never breaks MCP startup."""
     explicit = os.environ.get("DELEGATE_AGY_BIN")
     if explicit:
-        return explicit if (os.path.isfile(explicit) or shutil.which(explicit)) else None
+        return shutil.which(explicit) or (explicit if os.path.isfile(explicit) else None)
     return shutil.which("agy")
 
 
@@ -495,6 +510,7 @@ def child_env() -> dict[str, str]:
 
 def kill_group(proc) -> None:
     if proc.returncode is not None:
+        reap_group(proc)
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -507,8 +523,11 @@ def kill_group(proc) -> None:
 
 def reap_group(proc) -> None:
     """Kill leftovers of the process group even after the leader exited."""
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
 
@@ -586,6 +605,32 @@ async def _drain(stream, cap: int) -> bytes:
     return bytes(buf)
 
 
+async def _wait_for_process_group(proc) -> None:
+    # asyncio's wait() can wait for pipe EOF as well as child exit. A descendant
+    # holding a pipe open must be killed before we can finish draining it.
+    while proc.returncode is None:
+        await asyncio.sleep(0.05)
+    reap_group(proc)
+    await proc.wait()
+
+
+async def collect_process_output(proc, *drains, timeout, terminate=kill_group):
+    tasks = [asyncio.create_task(coro) for coro in (*drains, _wait_for_process_group(proc))]
+    try:
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout)
+    except BaseException:
+        terminate(proc)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        raise
+    return results[:-1]
+
+
 AUTH_HINT = ("agy session not readable in the jail (authentication failed inside the sandbox). "
              "Check `agy models` outside the jail; the login flow is never started by delegate-local.")
 
@@ -625,11 +670,12 @@ def parse_output(stdout: bytes, stderr: bytes, rc: int | None) -> dict:
                 except ValueError:
                     continue
     if not isinstance(data, dict):
-        out = {"success": False, "exit_code": rc,
-               "error": f"agy no devolvió JSON (rc={rc})" + (f": {tail}" if tail else "")}
+        diagnostic = " | stderr: [REDACTED]" if tail else ""
+        out = {"success": False, "exit_code": rc, "error": f"agy no devolvió JSON (rc={rc}){diagnostic}"}
         # Security L1: only agy's stderr, never the model's own stdout text, can mark quota
         return _mark_quota(out) if _quota_hit(tail) else out
     status = data.get("status")
+    status = status if status in ("SUCCESS", "ERROR", "FAILURE", "CANCELLED") else "UNKNOWN"
     out = {
         "status": status,
         "response": data.get("response") or "",
@@ -640,12 +686,10 @@ def parse_output(stdout: bytes, stderr: bytes, rc: int | None) -> dict:
         "exit_code": rc,
     }
     if status != "SUCCESS" or rc != 0:
-        detail = redact(str(data.get("error") or data.get("message") or ""))[:300]
         if re.search(r"(?i)authenticat|not logged in", f"{data.get('error', '')} {data.get('message', '')} {tail}"):
             out.update(success=False, error=AUTH_HINT + f" (status={status!r} rc={rc})")
             return out
-        out.update(success=False, error=f"agy terminó con status={status!r} rc={rc}"
-                   + (f": {detail}" if detail else "") + (f" | stderr: {tail}" if tail else ""))
+        out.update(success=False, error=f"agy terminó con status={status!r} rc={rc}")
         if _quota_hit(status, data.get("error"), data.get("message"), tail):
             _mark_quota(out)
         return out
@@ -660,6 +704,7 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
         return {"success": False,
                 "error": "agy binary no encontrado (instala con `brew install --cask antigravity-cli`, "
                          "o define DELEGATE_AGY_BIN)."}
+    binary = os.path.realpath(binary)
     timeout_s = norm["timeout_s"]
     if not sandbox_available():
         return {"success": False, "error": "sandbox-exec no disponible: agy no corre sin aislamiento."}
@@ -667,16 +712,21 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
     if git_err:
         return {"success": False, "failure_kind": "jail_git_config",
                 "error": git_err + " Hint: run: git branch --unset-upstream"}
+    if "DELEGATE_TEST_ISOLATION" in os.environ:
+        # Catch an inherited scratch override escaping the test session.
+        enforce_isolation(tempfile.gettempdir())
     try:
-        agy_home = make_agy_home()
+        agy_home = enforce_isolation(make_agy_home())
     except OSError as e:
         return {"success": False, "error": f"no se pudo crear el HOME privado de agy: {e.__class__.__name__}"}
-    norm = {**norm, "agy_home": agy_home}
     try:
-        fd, profile_path = tempfile.mkstemp(prefix="gemini-jail-", suffix=".sb",
-                                            dir=enforce_isolation(tempfile.gettempdir()))
+        temp_dir = os.path.join(agy_home, "tmp")
+        os.mkdir(temp_dir, 0o700)
+        norm = {**norm, "agy_home": agy_home, "temp_dir": temp_dir}
+        fd, profile_path = tempfile.mkstemp(prefix="gemini-jail-", suffix=".sb", dir=agy_home)
         with os.fdopen(fd, "w") as f:
-            f.write(build_profile(norm["workdir"], git_dirs=git_dirs, agy_home=agy_home))
+            f.write(build_profile(norm["workdir"], tmp_dirs=(temp_dir,), git_dirs=git_dirs,
+                                  agy_home=agy_home, agy_binary=binary))
     except (OSError, ValueError) as e:
         shutil.rmtree(agy_home, ignore_errors=True)
         return {"success": False, "error": f"no se pudo generar el perfil de sandbox: {redacted_exception(e)}"}
@@ -695,10 +745,6 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
         return res
     finally:
         shutil.rmtree(agy_home, ignore_errors=True)
-        try:
-            os.remove(profile_path)
-        except OSError:
-            pass
 
 
 async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) -> dict:
@@ -708,7 +754,7 @@ async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) 
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=norm["workdir"], stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True, env={**child_env(), "HOME": norm["agy_home"], **git_env()},
+            start_new_session=True, env={**child_env(), "HOME": norm["agy_home"], "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()},
         )
     except FileNotFoundError:
         return {"success": False, "error": f"agy binary no encontrado ('{binary}')."}
@@ -718,34 +764,13 @@ async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) 
         on_proc(proc)
     base = {"model": norm["model"], "effort": norm["effort"], "family": norm.get("family", DEFAULT_FAMILY)}
     try:
-        out_t = asyncio.ensure_future(_drain(proc.stdout, STDOUT_CAP))
-        err_t = asyncio.ensure_future(_drain(proc.stderr, STDOUT_CAP))
-        drains = asyncio.gather(out_t, err_t)
-        try:
-            stdout, stderr = await asyncio.wait_for(drains,
-                                                    timeout=timeout_s + KILL_GRACE_S)
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            kill_group(proc)
-            for t in (out_t, err_t):
-                t.cancel()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=10)
-            except (asyncio.TimeoutError, ProcessLookupError):
-                pass
-            return {"success": False, "status": "timeout", "error": f"agy timeout tras {timeout_s}s",
-                    "elapsed_s": round(time.time() - t0, 1), **base}
-    except BaseException:
-        kill_group(proc)  # client cancel or any failure: never leave the tree alive
-        for t in (out_t, err_t):
-            t.cancel()
-        await asyncio.gather(drains, out_t, err_t, return_exceptions=True)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except (asyncio.TimeoutError, ProcessLookupError):
-            pass
-        raise
-    reap_group(proc)  # L3: children agy left in its session die with it
+        stdout, stderr = await collect_process_output(
+            proc, _drain(proc.stdout, STDOUT_CAP), _drain(proc.stderr, STDOUT_CAP),
+            timeout=timeout_s + KILL_GRACE_S,
+        )
+    except asyncio.TimeoutError:
+        return {"success": False, "status": "timeout", "error": f"agy timeout tras {timeout_s}s",
+                "elapsed_s": round(time.time() - t0, 1), **base}
     res = parse_output(stdout, stderr, proc.returncode)
     res.update(base)
     res["elapsed_s"] = round(time.time() - t0, 1)
@@ -814,6 +839,7 @@ class GeminiJobs:
         self.sid = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.owner_fh = None
         self.jobs: dict[str, dict] = {}
+        self.saved_snapshot: tuple | None = None
         self.queue: deque[str] = deque()
         self.rt: dict[str, dict] = {}  # id -> {"task", "proc", "atask"}
         sweep_stale_agy_homes()
@@ -828,7 +854,13 @@ class GeminiJobs:
             data = {"v": 1, "server": {"sid": self.sid, "pid": os.getpid(), "saved_at": time.time()},
                     "jobs": {jid: {k: (_words(j.get(k)) if k == "final_response" else j.get(k))
                                    for k in PUBLIC_FIELDS} for jid, j in self.jobs.items()}}
-            write_json_atomic(self.state_file(), data)
+            path = self.state_file()
+            snapshot = (path, data["jobs"])
+            if snapshot != self.saved_snapshot or not os.path.exists(path):
+                write_json_atomic(path, data)
+                self.saved_snapshot = snapshot
+            for job in self.jobs.values():
+                job.pop("persist_error", None)
             return True
         except OSError as e:
             persist_failed(self.jobs, "gemini", e)
@@ -949,11 +981,12 @@ class GeminiJobs:
             out.append({"index": i, "id": jid, "status": "queued"})
         self._pump()
         self._trim()
-        self.save()
-        tags = {t.get("tag") for t in tasks}
-        tag = tags.pop() if len(tags) == 1 else None
-        return {"jobs": [{**o, "status": self.jobs[o["id"]]["status"]} for o in out],
-                "max_concurrent": self._max_concurrent(), **watch_fields((o["id"] for o in out), tag=tag)}
+        saved = self.save()
+        result = {"jobs": [{**o, "status": self.jobs[o["id"]]["status"]} for o in out],
+                  "max_concurrent": self._max_concurrent(), **watch_fields(o["id"] for o in out)}
+        if not saved:
+            result.update(success=False, error="gemini_snapshot_unavailable")
+        return result
 
     def _running(self) -> list[dict]:
         return [j for j in self.jobs.values() if j["status"] == "running"]

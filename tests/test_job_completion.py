@@ -89,12 +89,13 @@ async def test_codex_watch_empty_and_short(fake):
     jid = result['jobs'][0]['id']
     assert result['watch'] == 'delegate-wait ' + jid
     assert 'watch_hint' not in result  # the tool description already tells Mario to start Monitor
-    finished = (await _wait([jid], lambda jobs: jobs[0]['status'] == 'done'))[0]
-    assert finished['warnings'] == ['empty_response']
+    finished = (await _wait([jid], lambda jobs: jobs[0]['status'] == 'failed'))[0]
+    assert finished['error'] == 'codex_missing_final_message'
     full = (await server.poll_codex([jid], full=True))['jobs'][0]
-    assert set(full['warnings']) == {'empty_response', 'very_short_run'}
+    assert 'very_short_run' in full['warnings']
     persisted = json.loads(Path(server._codex_state_file()).read_text())['jobs'][jid]
-    assert set(persisted['warnings']) == {'empty_response', 'very_short_run'}
+    assert persisted['status'] == 'failed'
+    assert persisted['error'] == 'codex_missing_final_message'
 
 
 async def test_auth_queued_expiry(fake, monkeypatch):

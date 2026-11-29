@@ -107,6 +107,8 @@ def test_dsh_disabled_without_launcher(monkeypatch):
 
 def test_failover_switch(monkeypatch):
     monkeypatch.delenv("DELEGATE_FAILOVER", raising=False)
+    assert server._failover_candidates("glm-coding-plan") == []
+    monkeypatch.setenv("DELEGATE_FAILOVER", "1")
     assert server._failover_candidates("glm-coding-plan")
     for off in ("0", "false", "off"):
         monkeypatch.setenv("DELEGATE_FAILOVER", off)

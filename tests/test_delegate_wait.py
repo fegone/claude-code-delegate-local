@@ -255,9 +255,9 @@ def test_watch_fields():
     from delegate_state import watch_fields
 
     assert watch_fields(['cx-a', 'gm-b c']) == {'watch': "delegate-wait cx-a 'gm-b c'"}
-    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': 'delegate-wait --tag batch --expect 1'}
+    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': 'delegate-wait cx-a'}
     assert watch_fields(['cx-a'], tag='batch name', expect=3) == {
-        'watch': "delegate-wait --tag 'batch name' --expect 3"
+        'watch': 'delegate-wait cx-a'
     }
 
 

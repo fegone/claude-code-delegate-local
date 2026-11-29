@@ -20,6 +20,7 @@ import delegate_state
 import asyncio
 import atexit
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -32,10 +33,12 @@ import signal
 import stat
 import subprocess
 import time
+import tempfile
 import urllib.parse
 import uuid
 from collections import deque
 from contextlib import ExitStack, asynccontextmanager
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -452,8 +455,8 @@ FAILOVER_GRACE = float(os.getenv("DELEGATE_FAILOVER_GRACE", "10"))
 
 
 def _failover_enabled() -> bool:
-    """DELEGATE_FAILOVER=0 (or false/off/no) = never hop to another model. Read per call."""
-    return os.getenv("DELEGATE_FAILOVER", "1").strip().lower() not in ("0", "false", "off", "no")
+    """Switch providers only when the server operator explicitly enables failover."""
+    return os.getenv("DELEGATE_FAILOVER", "").strip().lower() in ("1", "true", "on", "yes")
 
 
 def _is_no_failover(model: str) -> bool:
@@ -755,10 +758,8 @@ def _derive_base(url: str) -> str:
     elif path.endswith("/v1"):
         path = path[:-3]
     return urllib.parse.urlunsplit((p.scheme, p.netloc, path.rstrip("/"), "", ""))
-# read_file: tope de chars devueltos por lectura. Por encima, el agente debe paginar
-# con offset/limit (NO re-leer lo mismo). Subido de 8000 para que archivos grandes
-# (controllers de 600-900 líneas) se puedan leer por rangos de verdad.
-MAX_READ_CHARS = 50000
+# Bound each page and reject oversized reads that do not request a range.
+MAX_READ_CHARS = 8000
 # Guard: don't slurp a giant file fully into RAM before applying MAX_READ_CHARS.
 MAX_READ_FILE_BYTES = int(os.getenv("DELEGATE_MAX_READ_FILE_BYTES", str(64 * 1024 * 1024)))
 # Cap on a single write_file payload.
@@ -902,30 +903,9 @@ _BASH_MAX_CONCURRENCY = int(os.getenv("DELEGATE_RUN_BASH_CONCURRENCY", "4"))
 # is interpolated into agent-definition load paths.
 _AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
-# Hint preventivo inyectado en el system prompt del agente delegado.
-# Reduce ReadTimeouts y context overflow en backends locales con techo de ctx por slot.
-# Se aprendió empíricamente: sprints con >3 archivos en un solo agente acumulan contexto
-# rápidamente con cada turno de tool calling, y se acercan al techo del slot del backend
-# (e.g., 262K tokens en llama-server con --parallel 4 sobre 1M total).
 CONTEXT_SCOPE_HINT = (
-    "IMPORTANT — backend context-window awareness:\n"
-    "If your task references more than 3 files or more than 300 lines of code total, "
-    "DO NOT load everything into context at once. Split the task mentally into sub-steps "
-    "of ≤3 files each. For each sub-step: read what you need, write/validate the change, "
-    "then move on. Do NOT keep accumulating files in context across turns — earlier file "
-    "contents are no longer needed once you've made the related change.\n"
-    "If the task list is long (≥4 distinct items), tell the user it should be split into "
-    "separate dispatches before you start, and stop.\n"
-    "\n"
-    "READING LARGE FILES — avoid the truncation loop:\n"
-    "read_file returns at most ~50KB and shows '[line N-M of TOTAL]'. For a big file, "
-    "read it in DIRECTED ranges with read_file(path, offset=N, limit=K) — never re-read a "
-    "range you already saw. To find what matters fast, prefer run_bash with grep/sed "
-    "(e.g. grep -n 'pattern' file) and then read only the relevant line range. "
-    "Each file/range should be read ONCE.\n"
-    "SYNTHESIZE EARLY: you have a limited turn budget. Reach a verdict/output well before "
-    "the last turn — do not spend every turn reading. If you've gathered enough to answer, "
-    "stop reading and produce the final result.\n"
+    "Work in small groups of related files. Use read_file offset/limit for targeted ranges. "
+    "Finish with enough turns left to verify your work."
 )
 
 @asynccontextmanager
@@ -965,9 +945,26 @@ def _full_profile_tool(fn):
 # ────────────────────────────────────────────────────────────────────────────────
 # Helpers: cargar system prompts de agentes existentes
 # ────────────────────────────────────────────────────────────────────────────────
-def _parse_md_with_frontmatter(path: pathlib.Path) -> tuple[dict, str]:
+def _read_regular_under(root, parts, cap: int | None = None) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(root, flags | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        for part in parts[:-1]:
+            fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+            stack.callback(os.close, fd)
+        with os.fdopen(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise OSError("regular file required")
+            data = file.read() if cap is None else file.read(cap + 1)
+            if cap is not None and len(data) > cap:
+                raise OSError("file exceeds byte limit")
+            return data
+
+
+def _parse_md_with_frontmatter(path: pathlib.Path, root: pathlib.Path | None = None) -> tuple[dict, str]:
     """Lee un .md con frontmatter YAML simple. Devuelve (frontmatter_dict, body_text)."""
-    raw = path.read_text(encoding="utf-8")
+    raw = _read_regular_under(root or path.parent, path.relative_to(root or path.parent).parts).decode("utf-8")
     if not raw.startswith("---"):
         return ({}, raw)
     parts = raw.split("---", 2)
@@ -995,17 +992,19 @@ def _load_agent(name: str, workdir: str | None = None) -> tuple[dict, str, str] 
     # (e.g. "../../etc/passwd") being interpolated into the load paths below.
     if not isinstance(name, str) or not _AGENT_NAME_RE.match(name):
         return None
-    candidates: list[tuple[pathlib.Path, str]] = []
+    candidates: list[tuple[pathlib.Path, pathlib.Path, str]] = []
     if workdir:
         wd = pathlib.Path(workdir)
-        candidates.append((wd / ".claude" / "agents" / f"{name}.md", "project-agent"))
-        candidates.append((wd / ".claude" / "skills" / name / "SKILL.md", "project-skill"))
-    candidates.append((AGENTS_DIR / f"{name}.md", "global"))
+        candidates.append((wd / ".claude" / "agents" / f"{name}.md", wd, "project-agent"))
+        candidates.append((wd / ".claude" / "skills" / name / "SKILL.md", wd, "project-skill"))
+    candidates.append((AGENTS_DIR / f"{name}.md", AGENTS_DIR, "global"))
 
-    for path, source in candidates:
-        if path.exists():
-            fm, body = _parse_md_with_frontmatter(path)
-            return (fm, body, source)
+    for path, root, source in candidates:
+        try:
+            fm, body = _parse_md_with_frontmatter(path, root)
+        except (OSError, UnicodeError):
+            continue
+        return fm, body, source
     return None
 
 
@@ -1018,7 +1017,7 @@ AGENT_TOOLS = [
         "description": (
             "Lee un archivo con números de línea. Path relativo al workdir o absoluto. "
             "Para archivos grandes usa offset/limit para leer por rangos (paginar) en vez "
-            "de re-leer; la respuesta indica 'línea N-M de TOTAL' y cómo continuar."
+            "de re-leer; la respuesta indica cómo continuar."
         ),
         "input_schema": {
             "type": "object",
@@ -1090,7 +1089,8 @@ def _kill_process_group(proc: "asyncio.subprocess.Process") -> None:
     """Kill the whole process group of a subprocess started with start_new_session=True,
     so children (shells, test runners) don't survive a timeout/cancellation."""
     if proc.returncode is not None:
-        return  # already reaped: its pid may belong to someone else now
+        _gemini_jobs.reap_group(proc)
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)  # pgid == pid; a reused non-leader pid raises ESRCH
     except (ProcessLookupError, PermissionError, OSError):
@@ -1266,6 +1266,7 @@ async def _cross_process_slot(bucket: str, limit: int, wait_max: float):
 
 
 _bash_semaphore: asyncio.Semaphore | None = None
+_shell_job: ContextVar[dict | None] = ContextVar("shell_job", default=None)
 
 
 def _get_bash_semaphore() -> asyncio.Semaphore:
@@ -1275,62 +1276,127 @@ def _get_bash_semaphore() -> asyncio.Semaphore:
     return _bash_semaphore
 
 
+async def _drain_shell_output(stream: asyncio.StreamReader, limit: int) -> tuple[bytes, int]:
+    prefix = bytearray()
+    total = 0
+    while chunk := await stream.read(65536):
+        total += len(chunk)
+        prefix.extend(chunk[:limit - len(prefix)])
+    return bytes(prefix), total
+
+
 async def _run_bash(workdir: str, command: str, timeout=None,
-                    default_timeout: int | None = None) -> str:
-    """Run a shell command non-blockingly (own process group, bounded concurrency,
-    hard timeout). Never blocks the event loop the way subprocess.run(shell=True) did."""
+                    default_timeout: int | None = None, *, read_only: bool = False) -> str:
+    """Run a confined shell with private temp storage and bounded output."""
     if not RUN_BASH_ENABLED:
         return "ERROR: run_bash disabled (DELEGATE_RUN_BASH=0)"
     async with _get_bash_semaphore():
         try:
-            proc = await asyncio.create_subprocess_shell(
-                command, cwd=workdir,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                env=_child_env(),  # allowlist: el shell del agente no ve los secretos
-            )
-        except Exception as e:
-            return f"ERROR: {type(e).__name__}: {e}"
-        eff_timeout = _resolve_bash_timeout(
-            timeout, default_timeout if default_timeout else RUN_BASH_TIMEOUT
+            parent = _codex_state_dir()
+            job = _shell_job.get()
+            if job is not None:
+                if "temp" not in job:
+                    job["temp"] = job["stack"].enter_context(
+                        tempfile.TemporaryDirectory(prefix="http-shell-", dir=parent))
+                return await _run_confined_shell(workdir, command, job["temp"], timeout, default_timeout, read_only)
+            with tempfile.TemporaryDirectory(prefix="http-shell-", dir=parent) as temp:
+                return await _run_confined_shell(workdir, command, temp, timeout, default_timeout, read_only)
+        except (OSError, ValueError) as e:
+            return f"ERROR: shell_confinement_failed ({redacted_exception(e)})"
+
+
+async def _run_confined_shell(workdir, command, temp, timeout, default_timeout, read_only):
+    storage = os.path.dirname(temp)
+    root = pathlib.Path(workdir).resolve()
+    home = pathlib.Path.home().resolve()
+    private = delegate_state.state_directories((storage,))
+    if home.is_relative_to(root) or any(root.is_relative_to(path) for path in private):
+        return "ERROR: shell_workdir_forbidden"
+    git_dirs, git_error = _gemini_jobs.resolve_git_dirs(workdir)
+    if git_error:
+        return "ERROR: shell_git_config"
+    profile = _gemini_jobs.build_profile(workdir, tmp_dirs=(temp,), git_dirs=git_dirs,
+                                         shell=True, read_only=read_only, protected=(storage,))
+    proc = await asyncio.create_subprocess_exec(
+        _gemini_jobs.SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", command,
+        cwd=workdir, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+        env={**_child_env(), **_gemini_jobs.git_env(), "HOME": temp, "TMPDIR": temp},
+    )
+
+    eff_timeout = _resolve_bash_timeout(
+        timeout, default_timeout if default_timeout else RUN_BASH_TIMEOUT
+    )
+    try:
+        (out, out_size), (err, err_size) = await _gemini_jobs.collect_process_output(
+            proc, _drain_shell_output(proc.stdout, 48004), _drain_shell_output(proc.stderr, 16004),
+            timeout=eff_timeout, terminate=_kill_process_group,
         )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=eff_timeout)
-        except asyncio.TimeoutError:
-            _kill_process_group(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except (asyncio.TimeoutError, ProcessLookupError):
-                pass
-            return (
-                f"ERROR: command timeout ({eff_timeout}s). Re-ejecuta una version "
-                f"acotada: anade head, -m 1, o restringe el path para que termine antes. "
-                f"Si el comando NECESITA ese tiempo, re-emitelo con timeout (hasta "
-                f"{RUN_BASH_MAX}s)."
-            )
-        except asyncio.CancelledError:
-            _kill_process_group(proc)
-            raise
-        so = (out or b"").decode("utf-8", "replace")
-        se = (err or b"").decode("utf-8", "replace")
-        so_t, se_t = so[:12000], se[:4000]
-        # Marcador de truncado: sin él, un resumen de fallos que cae después del corte
-        # se ve "verde" para el modelo, que reporta éxito con tests rojos (fallo
-        # histórico de esta tool: trabajo a medias reportado como éxito).
-        so_note = (f"\n[... stdout truncado a 12000 de {len(so)} chars — "
-                   f"re-ejecuta con grep/tail para ver el resto]") if len(so) > 12000 else ""
-        se_note = (f"\n[... stderr truncado a 4000 de {len(se)} chars — "
-                   f"re-ejecuta para ver el resto]") if len(se) > 4000 else ""
+    except asyncio.TimeoutError:
         return (
-            f"exit_code: {proc.returncode}\n"
-            f"--- stdout ---\n{so_t}{so_note}\n"
-            f"--- stderr ---\n{se_t}{se_note}"
+            f"ERROR: command timeout ({eff_timeout}s). Re-ejecuta una version "
+            f"acotada: anade head, -m 1, o restringe el path para que termine antes. "
+            f"Si el comando NECESITA ese tiempo, re-emitelo con timeout (hasta "
+            f"{RUN_BASH_MAX}s)."
         )
+    if proc.returncode == 71 and err.startswith(b"sandbox-exec:"):
+        return "ERROR: sandbox-exec failed"
+    so = (out or b"").decode("utf-8", "replace")
+    se = (err or b"").decode("utf-8", "replace")
+    so_t, se_t = so[:12000], se[:4000]
+    # Marcador de truncado: sin él, un resumen de fallos que cae después del corte
+    # se ve "verde" para el modelo, que reporta éxito con tests rojos (fallo
+    # histórico de esta tool: trabajo a medias reportado como éxito).
+    so_note = (f"\n[... stdout truncado a 12000 ({out_size} bytes totales) — "
+               f"re-ejecuta con grep/tail para ver el resto]") if len(so) > 12000 or out_size > len(out) else ""
+    se_note = (f"\n[... stderr truncado a 4000 ({err_size} bytes totales) — "
+               f"re-ejecuta para ver el resto]") if len(se) > 4000 or err_size > len(err) else ""
+    return (
+        f"exit_code: {proc.returncode}\n"
+        f"--- stdout ---\n{so_t}{so_note}\n"
+        f"--- stderr ---\n{se_t}{se_note}"
+    )
+
+
+def _read_file_page(file, args: dict) -> str:
+    try:
+        offset = max(1, int(args.get("offset") or 1))
+    except (TypeError, ValueError):
+        offset = 1
+    try:
+        limit = max(0, int(args.get("limit") or 0))
+    except (TypeError, ValueError):
+        limit = 0
+    out, chars, last, next_line = [], 0, offset - 1, None
+    for index in range(1, offset + (limit or MAX_READ_CHARS) + 1):
+        line = file.readline(MAX_READ_CHARS + 1)
+        if not line:
+            break
+        if index < offset:
+            while not line.endswith("\n") and len(line) == MAX_READ_CHARS + 1:
+                line = file.readline(MAX_READ_CHARS + 1)
+            continue
+        if limit and index >= offset + limit:
+            next_line = index
+            break
+        piece = f"{index}\t{line.rstrip(chr(10))}\n"
+        if chars + len(piece) > MAX_READ_CHARS:
+            next_line = index
+            if not out:
+                out.append(piece[:MAX_READ_CHARS] + "\n[línea truncada]\n")
+                last, next_line = index, index + 1
+            break
+        out.append(piece)
+        chars += len(piece)
+        last = index
+    header = f"[file {args['path']} | líneas {offset}-{last}]\n"
+    continuation = f"[Continúa con read_file(path, offset={next_line})]" if next_line else ""
+    return header + "".join(out) + continuation
 
 
 async def _execute_tool(workdir: str, name: str, args: dict[str, Any],
-                        default_timeout: int | None = None) -> str:
+                        default_timeout: int | None = None, *, read_only: bool = False) -> str:
     """Ejecuta una tool del agente local. Devuelve string (limitado en tamaño)."""
     try:
         if name == "read_file":
@@ -1338,17 +1404,20 @@ async def _execute_tool(workdir: str, name: str, args: dict[str, Any],
                 fpath = _safe_resolve(workdir, args["path"])
             except ValueError as e:
                 return f"ERROR: {e}"
+            def read_page():
+                def open_regular(path, flags):
+                    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+                with open(fpath, encoding="utf-8", errors="replace", opener=open_regular) as file:
+                    info = os.fstat(file.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        return "ERROR: regular file required"
+                    if info.st_size > MAX_READ_FILE_BYTES and not (args.get("offset") or args.get("limit")):
+                        return "ERROR: file too large for an unpaged read; use offset/limit"
+                    return _read_file_page(file, args)
+
             try:
-                if os.path.getsize(fpath) > MAX_READ_FILE_BYTES:
-                    return (
-                        f"ERROR: file too large (> {MAX_READ_FILE_BYTES} bytes) to read whole; "
-                        f"read a narrower range with offset/limit"
-                    )
-            except OSError:
-                pass
-            try:
-                with open(fpath, encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
+                return await asyncio.to_thread(read_page)
             except FileNotFoundError:
                 # F4: antes solo decia "no existe" y el agente gastaba turnos adivinando.
                 # Mostrarle el directorio le deja corregir el path en el mismo turno.
@@ -1370,31 +1439,9 @@ async def _execute_tool(workdir: str, name: str, args: dict[str, Any],
                     f"ERROR: {args['path']!r} es un directorio, no un archivo. "
                     f"Usa run_bash con ls para listarlo."
                 )
-            total = len(lines)
-            try:
-                offset = max(1, int(args.get("offset") or 1))
-            except (TypeError, ValueError):
-                offset = 1
-            limit = args.get("limit")
-            try:
-                limit = int(limit) if limit is not None else None
-            except (TypeError, ValueError):
-                limit = None
-            sel = lines[offset - 1: (offset - 1 + limit) if limit else None]
-            out, chars, last = [], 0, offset - 1
-            for idx, ln in enumerate(sel, start=offset):
-                piece = f"{idx}\t{ln.rstrip(chr(10))}\n"
-                if chars + len(piece) > MAX_READ_CHARS:
-                    nxt = idx
-                    body = "".join(out)
-                    return (
-                        f"[file {args['path']} | líneas {offset}-{idx - 1} de {total}]\n{body}"
-                        f"[... cortado en ~{MAX_READ_CHARS} chars. Continúa con "
-                        f"read_file(path, offset={nxt}) — NO re-leas líneas anteriores ...]"
-                    )
-                out.append(piece); chars += len(piece); last = idx
-            return f"[file {args['path']} | líneas {offset}-{last} de {total}]\n" + "".join(out)
         elif name == "write_file":
+            if read_only:
+                return "ERROR: read_only"
             try:
                 path = _safe_resolve(workdir, args["path"])
             except ValueError as e:
@@ -1417,10 +1464,11 @@ async def _execute_tool(workdir: str, name: str, args: dict[str, Any],
             return await _run_bash(
                 workdir, cmd,
                 timeout=args.get("timeout"), default_timeout=default_timeout,
+                **({"read_only": True} if read_only else {}),
             )
         return f"ERROR: unknown tool {name}"
     except Exception as e:
-        return f"ERROR: {type(e).__name__}: {e}"
+        return f"ERROR: {redacted_exception(e)}"
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -1703,7 +1751,7 @@ async def _consume_anthropic_stream(response: httpx.Response) -> dict:
         elif etype == "error":
             err = ev.get("error") or {}
             raise BackendStreamError(
-                f"{err.get('type', 'error')}: {err.get('message', '')}",
+                "backend_stream_error",
                 retryable=_stream_error_retryable(err.get("type")),
             )
 
@@ -1739,7 +1787,7 @@ async def _consume_openai_stream(response: httpx.Response) -> dict:
         if ev.get("error"):
             err = ev["error"] if isinstance(ev["error"], dict) else {"message": str(ev["error"])}
             raise BackendStreamError(
-                f"{err.get('type', 'error')}: {err.get('message', '')}",
+                "backend_stream_error",
                 retryable=_stream_error_retryable(err.get("type")),
             )
         if isinstance(ev.get("usage"), dict):
@@ -1789,10 +1837,8 @@ async def _consume_openai_stream(response: httpx.Response) -> dict:
 
 
 async def _raise_for_status_streamed(response: httpx.Response) -> None:
-    """raise_for_status para respuestas en modo stream: lee el body de error primero
-    para que e.response.text funcione en el manejo de errores del loop."""
+    """Check HTTP status without buffering or exposing the provider's error body."""
     if response.status_code >= 400:
-        await response.aread()
         response.raise_for_status()
 
 
@@ -1822,12 +1868,17 @@ def _evict_old_tool_results(
         and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in m["content"])
     ]
     evicted = 0
-    for i in idxs[:-keep] if len(idxs) > keep else []:
-        for block in messages[i]["content"]:
+    remaining = 32 * 1024
+    for position, i in enumerate(reversed(idxs)):
+        for block in reversed(messages[i]["content"]):
             if not (isinstance(block, dict) and block.get("type") == "tool_result"):
                 continue
             body = block.get("content")
             if not isinstance(body, str) or body.startswith("[desalojado"):
+                continue
+            size = len(body.encode("utf-8", "replace"))
+            if position < keep and size <= remaining:
+                remaining -= size
                 continue
             block["content"] = (
                 f"[desalojado para ahorrar contexto: {len(body)} chars de un turno anterior. "
@@ -1844,6 +1895,14 @@ def _evict_old_tool_results(
                 evicted_key = call_key_by_id.pop(block.get("tool_use_id"), None)
                 if evicted_key is not None:
                     seen_calls.pop(evicted_key, None)
+    for message in messages[:-2]:
+        if message.get("role") != "assistant" or not isinstance(message.get("content"), list):
+            continue
+        for block in message["content"]:
+            if block.get("type") == "tool_use" and block.get("name") == "write_file":
+                arguments = block.get("input")
+                if isinstance(arguments, dict) and isinstance(arguments.get("content"), str):
+                    block["input"] = {**arguments, "content": "[contenido omitido del historial]"}
     return evicted
 
 def _supports_prompt_caching(model: str) -> bool:
@@ -2105,30 +2164,17 @@ async def _delegate_one_impl(
             "available_hint": "usa list_local_agents() para ver disponibles globalmente",
         }
     frontmatter, body, agent_source = agent
+    read_only = _es_agente_de_solo_lectura(agent_name)
+    tools = [tool for tool in AGENT_TOOLS if not read_only or tool["name"] != "write_file"]
 
-    # System prompt: tag de routing + context-window hint + frontmatter info + body original del agente
+    delivery = "Return a concise review with evidence." if read_only else "Save large artifacts to files."
     full_system = (
-        f"{eff_mode}\n\n"
-        f"You are running as the '{agent_name}' agent.\n"
-        f"Workdir: {workdir_abs} (use relative paths or absolute).\n"
-        # Auditoría 2026-09-24 §5: sin fecha, el modelo solo conoce la de sus pesos y
-        # fechaba informes con meses de viejo.
+        f"{eff_mode}\n"
+        f"Agent: {agent_name}. Workdir: {workdir_abs}.\n"
         f"Today's date: {time.strftime('%Y-%m-%d')}.\n"
-        f"You have 3 tools: read_file, write_file, run_bash. Use them iteratively.\n"
-        f"When the task is complete, respond with a final text message WITHOUT tool_use.\n"
-        # F6: sin esto el agente no sabe cuanto presupuesto le queda y lo gasta por inercia.
-        f"Turn budget: {max_turns} tool-calling turns (hard stop). Plan to finish with margin.\n"
-        # F5: nada empujaba a la brevedad, y el harness da un presupuesto enorme por turno.
-        # Despachos reales generaron 20.000-38.000 tokens de salida sin que la tarea lo pidiera.
-        f"Keep every intermediate message short (1-3 lines). Put large artifacts in FILES via "
-        f"write_file, never paste long content into a response. Your final answer should be a "
-        f"compact summary (under ~200 words) pointing at what you wrote or verified, unless the "
-        f"task explicitly asks for inline long-form text.\n"
-        # Del hallazgo del auditor GLM: el nudge existe porque los modelos anuncian en vez de
-        # actuar. Decirlo aqui evita pagar el turno extra del nudge.
-        f"Do not announce what you are about to do: just call the tool. Announcing without "
-        f"acting costs an extra round-trip.\n\n"
-        f"{CONTEXT_SCOPE_HINT}\n"
+        f"Tools: {', '.join(tool['name'] for tool in tools)}. Turn budget: {max_turns}.\n"
+        f"Use tools directly and keep intermediate messages short. {delivery} "
+        f"Finish with a concise text response.\n{CONTEXT_SCOPE_HINT}\n"
         f"--- AGENT DEFINITION ---\n{body}"
     )
 
@@ -2224,7 +2270,7 @@ async def _delegate_one_impl(
                     }
                 resp = await asyncio.wait_for(
                     _call_backend(
-                        messages, full_system, model, tools=AGENT_TOOLS,
+                        messages, full_system, model, tools=tools,
                         max_tokens=max_tokens, url=url, key=key,
                     ),
                     # El intento nunca puede sobrevivir al deadline del despacho.
@@ -2235,7 +2281,7 @@ async def _delegate_one_impl(
                 code = e.response.status_code
                 # Retry only transient statuses; other 4xx (bad payload/auth, incl. GLM's
                 # 1210 max_tokens error) are deterministic — retrying wastes time/quota.
-                if code in RETRYABLE_STATUS and attempt < BACKEND_MAX_RETRIES:
+                if turn == 1 and code in RETRYABLE_STATUS and attempt < BACKEND_MAX_RETRIES:
                     # `is not None`: un Retry-After: 0 explícito es válido ("reintenta ya")
                     # y con `or` caía al backoff, esperando de más.
                     delay = _retry_delay(attempt, _retry_after_seconds(e.response))
@@ -2257,7 +2303,7 @@ async def _delegate_one_impl(
                     continue
                 return {
                     "success": False,
-                    "error": f"backend HTTP {code}: {e.response.text[:300]}",
+                    "error": f"backend_http_{code}",
                     "turn_failed": turn,
                 }
             except (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError, BackendStreamError) as e:
@@ -2271,8 +2317,8 @@ async def _delegate_one_impl(
                 # despacho entero. El resto de transitorios mantienen la escalera corta.
                 is_connect = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
                 max_tries = CONNECT_MAX_RETRIES if is_connect else BACKEND_MAX_RETRIES
-                if retryable and attempt < max_tries:
-                    last_transient = f"{type(e).__name__}: {e}"
+                if turn == 1 and is_connect and retryable and attempt < max_tries:
+                    last_transient = redacted_exception(e)
                     delay = _retry_delay(attempt, connect=is_connect)
                     # Dormir mas de lo que queda del deadline es tiempo tirado: el proximo
                     # intento moriria en el chequeo de DISPATCH_MIN_SLICE igual.
@@ -2291,13 +2337,13 @@ async def _delegate_one_impl(
                     continue
                 return {
                     "success": False,
-                    "error": f"backend call failed after {attempt + 1} attempts: {type(e).__name__}: {e}",
+                    "error": f"backend_{type(e).__name__}",
                     "turn_failed": turn,
                 }
             except Exception as e:
                 return {
                     "success": False,
-                    "error": f"backend call failed: {type(e).__name__}: {e}",
+                    "error": f"backend_{type(e).__name__}",
                     "turn_failed": turn,
                 }
         if resp is None:
@@ -2478,9 +2524,14 @@ async def _delegate_one_impl(
                     else:
                         seen_calls.clear()
                         call_key_by_id.clear()
-                    result = await _execute_tool(
-                        workdir_abs, name, args, default_timeout=bash_default_timeout,
-                    )
+                    try:
+                        result = await asyncio.wait_for(
+                            _execute_tool(workdir_abs, name, args, default_timeout=bash_default_timeout,
+                                          **({"read_only": True} if read_only else {})),
+                            timeout=max(0, deadline - time.time()),
+                        )
+                    except TimeoutError:
+                        result = "ERROR: dispatch deadline reached"
                     if name == "run_bash":
                         # _execute_tool devuelve "exit_code: N\n--- stdout ---..."
                         bash_calls += 1
@@ -2613,6 +2664,21 @@ async def _delegate_one_impl(
     }
 
 
+@asynccontextmanager
+async def _provider_admission(semaphore, provider, grace):
+    deadline = time.monotonic() + grace
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=max(0.001, grace))
+    except TimeoutError:
+        raise SlotWaitTimeout(f"provider queue timeout ({provider})") from None
+    try:
+        async with _cross_process_slot(provider, _provider_concurrency(provider),
+                                       max(0, deadline - time.monotonic())):
+            yield
+    finally:
+        semaphore.release()
+
+
 async def _dispatch_bounded(
     agent_name: str,
     task: str,
@@ -2625,74 +2691,66 @@ async def _dispatch_bounded(
     key: str | None = None,
     mode_tag: str | None = None,
 ) -> dict:
-    """_delegate_one_impl + semáforo del proveedor, en UN solo lugar.
+    with ExitStack() as stack:
+        token = _shell_job.set({"stack": stack})
+        try:
+            async with asyncio.timeout(DISPATCH_TIMEOUT):
+                return await _dispatch_with_admission(agent_name, task, workdir, max_turns, model,
+                                                      max_tokens, ctx, url, key, mode_tag)
+        except TimeoutError:
+            return {"success": False, "error": "dispatch_deadline", "timeout_scope": "dispatch"}
+        finally:
+            _shell_job.reset(token)
 
-    Antes el semáforo solo lo adquiría delegate_batch: delegate_to_local_agent y
-    delegate_to_provider llamaban a _delegate_one_impl directo y bypassaban el cap
-    por proveedor — N despachos directos concurrentes contra el mismo plan (GLM)
-    disparaban los 429/529 en cascada. Todas las tools MCP entran por aquí.
 
-    El bucket se calcula con el model EFECTIVO (incl. el auto-route a CODING_MODEL
-    que _delegate_one_impl hace adentro); el wrapper viejo de batch lo calculaba con
-    el model SIN resolver y podía contar el slot del bucket equivocado. El semáforo
-    se toma antes de que _delegate_one_impl fije su t0/deadline: el deadline sigue
-    sin contar tiempo de cola (semántica que batch ya tenía) y BATCH_TASK_TIMEOUT =
-    DISPATCH_TIMEOUT + grace sigue cubriendo cola + despacho.
-    """
+async def _dispatch_with_admission(
+    agent_name: str,
+    task: str,
+    workdir: str = ".",
+    max_turns: int = 0,
+    model: str = DEFAULT_MODEL,
+    max_tokens: int | None = None,
+    ctx: Context | None = None,
+    url: str | None = None,
+    key: str | None = None,
+    mode_tag: str | None = None,
+) -> dict:
+    """Admit a dispatch within bounded provider waits before starting any model work."""
     eff_model = model
     if isinstance(agent_name, str) and model == DEFAULT_MODEL \
             and agent_name.lower() in CODING_AGENTS:
         eff_model = CODING_MODEL
     t_queue0 = time.monotonic()
     sem, prov = await _get_provider_semaphore(eff_model)
-    # Dos capas: el asyncio.Semaphore acota ESTA instancia (barato, sin I/O) y el slot por
-    # flock acota el total entre todas las sesiones de Claude Code abiertas. El in-process
-    # va primero para que el polling del cross-process solo lo hagan los que ya ganaron
-    # su turno local.
-    async with sem:
+    try:
+        async with _provider_admission(sem, prov, BATCH_QUEUE_GRACE):
+            queued_s = time.monotonic() - t_queue0
+            out = await _delegate_one_impl(
+                agent_name=agent_name, task=task, workdir=workdir, max_turns=max_turns,
+                model=model, max_tokens=max_tokens, ctx=ctx, url=url, key=key, mode_tag=mode_tag,
+            )
+            if isinstance(out, dict):
+                _log_dispatch(out, eff_model, prov, queued_s)
+            return out
+    except SlotWaitTimeout as e:
+        queue_error = str(e)
+
+    tried = [eff_model]
+    for alt in _failover_candidates(eff_model) if url is None else ():
+        alt_sem, alt_prov = await _get_provider_semaphore(alt)
         try:
-            async with _cross_process_slot(prov, _provider_concurrency(prov), BATCH_QUEUE_GRACE):
-                queued_s = time.monotonic() - t_queue0
+            async with _provider_admission(alt_sem, alt_prov, FAILOVER_GRACE):
                 out = await _delegate_one_impl(
                     agent_name=agent_name, task=task, workdir=workdir, max_turns=max_turns,
-                    model=model, max_tokens=max_tokens, ctx=ctx, url=url, key=key,
-                    mode_tag=mode_tag,
+                    model=alt, max_tokens=max_tokens, ctx=ctx, mode_tag=mode_tag,
                 )
                 if isinstance(out, dict):
-                    _log_dispatch(out, eff_model, prov, queued_s)
+                    out.update(failed_over_from=eff_model, requested_model=eff_model, model_used=alt,
+                               failover_note=f"requested {eff_model} but served by {alt} (provider pool full)")
+                    _log_dispatch(out, eff_model, alt_prov, time.monotonic() - t_queue0)
                 return out
-        except SlotWaitTimeout as e:
-            queue_error = str(e)
-
-    # Pool full. Walk the chain — outside the first model's semaphore, so waiting
-    # here does not hold a slot the queue behind us could be using.
-    tried = [eff_model]
-    for alt in _failover_candidates(eff_model):
-        alt_sem, alt_prov = await _get_provider_semaphore(alt)
-        async with alt_sem:
-            try:
-                async with _cross_process_slot(
-                        alt_prov, _provider_concurrency(alt_prov), FAILOVER_GRACE):
-                    out = await _delegate_one_impl(
-                        agent_name=agent_name, task=task, workdir=workdir,
-                        max_turns=max_turns, model=alt, max_tokens=max_tokens,
-                        ctx=ctx, url=url, key=key, mode_tag=mode_tag,
-                    )
-                    # Say so. A result that silently came from another model is
-                    # how you end up comparing two models and measuring one.
-                    if isinstance(out, dict):
-                        out["failed_over_from"] = eff_model
-                        out["requested_model"] = eff_model
-                        out["model_used"] = alt
-                        out["failover_note"] = (
-                            f"requested {eff_model} but served by {alt} "
-                            "(provider pool full; disable with DELEGATE_FAILOVER=0)")
-                        _log_dispatch(out, eff_model, alt_prov,
-                                      time.monotonic() - t_queue0)
-                    return out
-            except SlotWaitTimeout:
-                tried.append(alt)
-                continue
+        except SlotWaitTimeout:
+            tried.append(alt)
 
     out = {
         "success": False,
@@ -2826,7 +2884,7 @@ async def delegate_batch(
         except Exception as e:
             return {
                 "success": False,
-                "error": f"batch task {idx} crashed: {type(e).__name__}: {e}",
+                "error": f"batch task {idx} crashed: {redacted_exception(e)}",
                 "task_index": idx,
                 "agent_name": agent_name,
             }
@@ -2881,7 +2939,7 @@ async def delegate_batch(
                 except Exception as e:  # defensive: bounded wrapper should not raise
                     results_by_idx[idx] = {
                         "success": False,
-                        "error": f"batch task {idx} crashed: {type(e).__name__}: {e}",
+                        "error": f"batch task {idx} crashed: {redacted_exception(e)}",
                         "task_index": idx,
                     }
             if ctx:
@@ -2992,7 +3050,7 @@ async def local_backend_status() -> dict:
             else:
                 out["models_error"] = f"HTTP {r2.status_code}"
     except Exception as e:
-        out["error"] = f"{type(e).__name__}: {e}"
+        out["error"] = redacted_exception(e)
     # Responses and exception messages can echo credentials.
     def redact(value):
         if isinstance(value, str):
@@ -3025,7 +3083,7 @@ CODEX_ALLOW_DANGER = os.getenv("DELEGATE_CODEX_ALLOW_DANGER", "0").lower() in ("
 CODEX_STDOUT_CAP = int(os.getenv("DELEGATE_CODEX_STDOUT_CAP", str(512 * 1024)))
 
 
-async def _drain_capped(stream: asyncio.StreamReader, cap_bytes: int, on_chunk=None) -> bytes:
+async def _drain_capped(stream: asyncio.StreamReader, cap_bytes: int, on_chunk=None, observe=None) -> bytes:
     """Read a stream to EOF keeping only the last `cap_bytes` (ring buffer). Prevents an
     unbounded subprocess from exhausting RAM via communicate()."""
     buf: deque[bytes] = deque()
@@ -3034,6 +3092,8 @@ async def _drain_capped(stream: asyncio.StreamReader, cap_bytes: int, on_chunk=N
         chunk = await stream.read(65536)
         if not chunk:
             break
+        if observe is not None:
+            observe(chunk)
         if on_chunk is not None:
             try:
                 on_chunk()
@@ -3110,24 +3170,33 @@ def _resolve_codex_model(model: str) -> str:
 async def _codex_installed_version() -> tuple | None:
     """(major, minor, patch) de `codex --version`, cacheado; None si no se puede leer."""
     global _codex_version_cache
-    if _codex_version_cache is not None:
-        return _codex_version_cache
     try:
+        binary = shutil.which(CODEX_BIN)
+        if binary is None:
+            return None
+        info = os.stat(binary)
+        fingerprint = (binary, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if _codex_version_cache is not None and _codex_version_cache[0] == fingerprint:
+            return _codex_version_cache[1]
         proc = await asyncio.create_subprocess_exec(
-            CODEX_BIN, "--version",
+            binary, "--version",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=_child_env(("CODEX_HOME",)),
+            start_new_session=True,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        ((out, _),) = await _gemini_jobs.collect_process_output(
+            proc, _drain_shell_output(proc.stdout, 4096), timeout=15,
+        )
     except (FileNotFoundError, asyncio.TimeoutError, OSError):
         return None
     m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out.decode("utf-8", "replace"))
     if not m:
         return None
-    _codex_version_cache = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
-    return _codex_version_cache
+    version = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    _codex_version_cache = (fingerprint, version)
+    return version
 
 
 async def _codex_version_error(model: str) -> str | None:
@@ -3220,25 +3289,31 @@ async def delegate_to_codex(
     if downgrade and effort != "low":
         warning = _codex_downgrade_warning(warning, f"delegate_to_codex ({task.strip()[:80]})", effort)
         effort = "low"
-    # Same cross-process limits as submit_codex: global slots + one job per checkout.
+    deadline = asyncio.get_running_loop().time() + timeout_s
     try:
-        locks = await _codex_wait_locks(workdir_abs)
+        async with asyncio.timeout_at(deadline):
+            locks = await _codex_wait_locks(workdir_abs, read_only=True) if sandbox == "read-only" else await _codex_wait_locks(workdir_abs)
+    except TimeoutError:
+        return {"success": False, "error": "codex timeout in queue"}
     except CodexLockError as e:
         return {"success": False, "error": f"admisión cerrada (fail closed): {redacted_exception(e)}"}
     if locks is None:
         return {"success": False,
                 "error": f"sin slot de Codex libre tras {CODEX_LOCK_WAIT_S:.0f}s (límite compartido entre sesiones)"}
-    if ctx:
-        try:
-            await ctx.report_progress(progress=0, total=1, message=f"codex {model} corriendo…")
-        except Exception:
-            pass
     try:
-        await _codex_stagger()
-        res = await _run_codex_job(
-            prompt, model, effort, workdir_abs, sandbox, timeout_s,
-            pass_fds=tuple(h.fileno() for h in locks),
-        )
+        async with asyncio.timeout_at(deadline):
+            if ctx:
+                try:
+                    await ctx.report_progress(progress=0, total=1, message=f"codex {model} corriendo…")
+                except Exception:
+                    pass
+            await _codex_stagger()
+            res = await _run_codex_job(
+                prompt, model, effort, workdir_abs, sandbox, max(0, deadline - asyncio.get_running_loop().time()),
+                pass_fds=tuple(h.fileno() for h in locks),
+            )
+    except TimeoutError:
+        return {"success": False, "error": "codex timeout"}
     except CodexLockError as e:
         return {"success": False, "error": f"admisión cerrada (fail closed): {redacted_exception(e)}"}
     finally:
@@ -3252,19 +3327,20 @@ async def delegate_to_codex(
             _codex_mark_auth_failed()
     except CodexLockError as e:
         logging.getLogger(__name__).warning("codex shared state not updated: %s", redacted_exception(e))
+    res.pop("made_progress", None)
     if warning:
         res["warning"] = warning
     return res
 
 
-async def _codex_wait_locks(workdir_abs: str) -> list | None:
+async def _codex_wait_locks(workdir_abs: str, *, read_only: bool = False) -> list | None:
     end = time.time() + CODEX_LOCK_WAIT_S
     ident = _codex_identity(workdir_abs)
     while True:
         gate = _codex_gate()
         if gate["state"] == "auth_failed":
             raise CodexLockError(gate["message"])
-        locks = _codex_try_locks(workdir_abs, ident, gate)
+        locks = _codex_try_locks(workdir_abs, ident, gate, **({"read_only": True} if read_only else {}))
         if locks is not None:
             return locks
         if time.time() >= end:
@@ -3511,28 +3587,29 @@ async def _run_codex_job(
 async def _run_codex_core(
     task, model, effort, workdir_abs, sandbox, timeout_s, on_proc, pass_fds, sqlite_home, on_activity,
 ) -> dict:
-    # -o escribe SOLO el mensaje final del agente a un archivo → parseo limpio, sin
-    # tener que rascar el stream de eventos. uuid en el nombre: os.getpid() es
-    # constante en este server async, dos llamadas en el mismo segundo colisionarían.
-    out_file = os.path.join(workdir_abs, f".codex-last-{uuid.uuid4().hex}.txt")
-    cmd = _codex_cmd(model, workdir_abs, sandbox, out_file, task, effort, sqlite_home)
+    # The CLI writes its final message to the private directory for this run.
+    out_file = os.path.join(sqlite_home, "last-message.txt")
+    cmd = _codex_cmd(model, workdir_abs, sandbox, out_file, "-", effort, sqlite_home)
     t0 = time.time()
     child_env = _child_env(("CODEX_HOME",))
     child_env["CODEX_SQLITE_HOME"] = sqlite_home
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=workdir_abs,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,  # own process group -> kill the whole tree on timeout/cancel
-            # Misma allowlist que run_bash. Codex se autentica con ~/.codex/auth.json, así
-            # que le basta HOME + PATH; CODEX_HOME pasa explícito (un solo login compartido).
-            # Que OPENAI_API_KEY quede fuera es deseado: el plan de ChatGPT es la única ruta.
-            env=child_env,
-            pass_fds=pass_fds,  # lock handles: held as long as the codex tree lives
-        )
+        with tempfile.TemporaryFile(dir=sqlite_home) as prompt_stdin:
+            prompt_stdin.write(task.encode("utf-8"))
+            prompt_stdin.seek(0)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=workdir_abs,
+                stdin=prompt_stdin,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,  # own process group -> kill the whole tree on timeout/cancel
+                # Misma allowlist que run_bash. Codex se autentica con ~/.codex/auth.json, así
+                # que le basta HOME + PATH; CODEX_HOME pasa explícito (un solo login compartido).
+                # Que OPENAI_API_KEY quede fuera es deseado: el plan de ChatGPT es la única ruta.
+                env=child_env,
+                pass_fds=pass_fds,  # lock handles: held as long as the codex tree lives
+            )
         if on_proc is not None:
             on_proc(proc, out_file)
     except FileNotFoundError:
@@ -3541,10 +3618,20 @@ async def _run_codex_core(
             "error": f"codex binary no encontrado ('{CODEX_BIN}'). Instala @openai/codex y loguéate con tu plan.",
         }
 
+    progressed = False
+    suffix = b""
+
+    def observe(chunk):
+        nonlocal progressed, suffix
+        if not progressed:
+            data = suffix + chunk
+            progressed = bool(re.search(rb'"type"\s*:\s*"item\.(started|updated|completed)"', data))
+            suffix = data[-128:]
+
     try:
-        # Drain capped (bounded RAM) instead of communicate() which buffers everything.
+        # Keep the progress flag even if the corresponding event ages out of the tail.
         stdout_data = await asyncio.wait_for(
-            _drain_capped(proc.stdout, CODEX_STDOUT_CAP, on_activity), timeout=timeout_s
+            _drain_capped(proc.stdout, CODEX_STDOUT_CAP, on_activity, observe), timeout=timeout_s
         )
         try:
             await asyncio.wait_for(proc.wait(), timeout=CODEX_WAIT_AFTER_EOF_S)
@@ -3590,7 +3677,7 @@ async def _run_codex_core(
         _kill_process_group(proc)
         _cleanup_file(out_file)
         return {"success": False, "error": "codex no reportó código de salida (returncode desconocido)",
-                "failure_kind": "infra", "exit_code": None, "stdout_tail": stdout_text[-1500:], **base}
+                "failure_kind": "infra", "exit_code": None, **base}
 
     # Errores conocidos del plan → mensaje claro. SOLO con exit no-cero: un run exitoso que
     # MENCIONE "rate limit" en su razonamiento no es una cuota agotada.
@@ -3598,7 +3685,8 @@ async def _run_codex_core(
         own = _codex_own_error_text(stdout_text)
         cls = _codex_classify_failure(rc, own)
         kind = cls["kind"]
-        extra = {"failure_kind": kind, "exit_code": rc, "retry_after_s": cls["retry_after_s"], **base}
+        extra = {"failure_kind": kind, "exit_code": rc, "retry_after_s": cls["retry_after_s"],
+                 "made_progress": progressed, **base}
         low = own.lower()
         if kind == "auth":
             _cleanup_file(out_file)
@@ -3617,9 +3705,8 @@ async def _run_codex_core(
 
     final_message = ""
     try:
-        if os.path.isfile(out_file):
-            with open(out_file, "r", encoding="utf-8", errors="replace") as f:
-                final_message = f.read().strip()
+        final_message = _read_regular_under(sqlite_home, ("last-message.txt",), CODEX_STDOUT_CAP)
+        final_message = final_message.decode("utf-8", "replace").strip()
     except OSError:
         pass
     finally:
@@ -3634,17 +3721,20 @@ async def _run_codex_core(
             "success": False,
             "error": err,
             "final_response": final_message or None,
-            "stdout_tail": stdout_text[-1500:],
             **extra,
         }
         _log_dispatch(out, model, "codex", 0.0)
         return out
 
+    final_message = final_message or _codex_text_from_events(stdout_text)
+    if not final_message:
+        return {"success": False, "error": "codex_missing_final_message",
+                "failure_kind": "infra", "exit_code": 0, **base}
     out = {
         "success": True,
         "model": model,
         "effort": effort or "config-default",
-        "final_response": final_message or _codex_text_from_events(stdout_text),
+        "final_response": final_message,
         "elapsed_s": elapsed,
         "workdir": workdir_abs,
         "auth": "chatgpt-plan",
@@ -3660,8 +3750,20 @@ async def _run_codex_core(
 
 
 def _codex_text_from_events(stdout_text: str) -> str:
-    """Fallback when -o produced nothing: the tail of the JSONL stream, bounded."""
-    return stdout_text[-4000:]
+    """Use the last completed agent message when the CLI output file is empty."""
+    for line in reversed(stdout_text.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            message = item.get("text")
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+    return ""
 
 
 def _cleanup_file(path: str) -> None:
@@ -3679,8 +3781,8 @@ def _cleanup_file(path: str) -> None:
 # orchestrator needs to launch them, keep working and collect results later:
 #   submit_codex(tasks) -> job ids immediately · poll_codex(ids) · cancel_codex(id)
 # Jobs run on the server's event loop through _run_codex_job. A bounded FIFO queue and
-# a concurrency cap (DELEGATE_CODEX_MAX_CONCURRENT, default 8, plus DELEGATE_CODEX_MAX_PER_PROJECT, default 6) apply, and only ONE job
-# runs per checkout/worktree root at a time (a second one for the same root waits in the queue).
+# Account and project caps apply. Each checkout allows one writer or multiple
+# CLI-sandboxed read-only jobs.
 # State lives in memory and is mirrored to a small JSON file so that after a server
 # restart jobs that were queued/running are reported as `lost`, never forgotten.
 # ────────────────────────────────────────────────────────────────────────────────
@@ -3851,12 +3953,12 @@ def _flock_open(path: pathlib.Path):
     return os.fdopen(fd, "a+")
 
 
-def _flock_try(path: pathlib.Path):
+def _flock_try(path: pathlib.Path, mode: int = fcntl.LOCK_EX):
     # O_NOFOLLOW: a symlink planted as a lock/state file is refused, never followed.
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     fh = os.fdopen(fd, "a+")
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, mode | fcntl.LOCK_NB)
         return fh
     except OSError:
         fh.close()
@@ -4211,7 +4313,7 @@ def _codex_account_view() -> dict:
 
 
 def _codex_try_locks(workdir: str, ident: tuple[str, str] | None = None,
-                     gate: dict | None = None) -> list | None:
+                     gate: dict | None = None, *, read_only: bool = False) -> list | None:
     """Non-blocking: the checkout-root lock + one per-project slot + one global slot (both
     within the EFFECTIVE caps). None = not available now (or the account gate is closed).
     Raises CodexLockError when storage or caps are broken: callers fail closed. The handles
@@ -4230,7 +4332,8 @@ def _codex_try_locks(workdir: str, ident: tuple[str, str] | None = None,
         enforce_isolation(base / "wd").mkdir(mode=0o700, exist_ok=True)
         proj_dir = enforce_isolation(slots / f"proj-{hashlib.sha1(project.encode()).hexdigest()}")
         proj_dir.mkdir(mode=0o700, exist_ok=True)
-        wd = _flock_try(base / "wd" / f"{hashlib.sha1(root.encode()).hexdigest()}.lock")
+        checkout_lock = base / "wd" / f"{hashlib.sha1(root.encode()).hexdigest()}.lock"
+        wd = _flock_try(checkout_lock, fcntl.LOCK_SH) if read_only else _flock_try(checkout_lock)
         if wd is None:
             return None
         held.append(wd)
@@ -4259,47 +4362,57 @@ def _codex_release(locks: list | None) -> None:
 
 
 # ── weekly quota (reads the rate_limits Codex itself logs in ~/.codex/sessions) ───────
+@lru_cache(maxsize=16)
+def _codex_quota_windows(path: pathlib.Path, stamp: tuple) -> tuple:
+    with path.open("rb") as file:
+        file.seek(0, 2)
+        file.seek(max(0, file.tell() - 262144))
+        lines = file.read(262144).decode("utf-8", "replace").splitlines()
+    windows = []
+    for line in reversed(lines):
+        if '"used_percent"' not in line:
+            continue
+        try:
+            limits = json.loads(line)["payload"]["rate_limits"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not isinstance(limits, dict):
+            continue
+        for key in ("primary", "secondary"):
+            window = limits.get(key)
+            if not isinstance(window, dict):
+                continue
+            minutes, percent, resets = (window.get(k) for k in ("window_minutes", "used_percent", "resets_at"))
+            if isinstance(minutes, (int, float)) and minutes >= 7 * 24 * 60 and isinstance(percent, (int, float)):
+                windows.append((resets if isinstance(resets, (int, float)) else None, float(percent)))
+    return tuple(windows)
+
+
 def _codex_weekly_used_percent() -> float | None:
-    """Latest weekly (>= 7 days window) used_percent still inside its window, or None."""
+    """Latest weekly used_percent still inside its window."""
     root = pathlib.Path(enforce_isolation(CODEX_SESSIONS_DIR))
     now = time.time()
-    seen = 0
+    files = []
     try:
-        files: list[pathlib.Path] = []
         for y in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)[:2]:
             for m in sorted((p for p in y.iterdir() if p.is_dir()), reverse=True)[:2]:
                 for d in sorted((p for p in m.iterdir() if p.is_dir()), reverse=True)[:3]:
-                    files.extend(d.glob("*.jsonl"))
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                    for path in d.glob("*.jsonl"):
+                        try:
+                            info = path.stat()
+                        except OSError:
+                            continue
+                        files.append((info.st_mtime_ns, path, info))
     except OSError:
         return None
-    for f in files:
-        if seen >= 8:
-            break
-        seen += 1
+    for _, path, info in sorted(files, reverse=True)[:8]:
         try:
-            with open(f, "rb") as fh:
-                fh.seek(0, 2)
-                fh.seek(max(0, fh.tell() - 262144))
-                lines = fh.read().decode("utf-8", "replace").splitlines()
+            for resets, percent in _codex_quota_windows(
+                    path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
+                if resets is None or resets >= now:
+                    return percent
         except OSError:
             continue
-        for line in reversed(lines):
-            if '"used_percent"' not in line:
-                continue
-            try:
-                rl = json.loads(line)["payload"]["rate_limits"]
-            except (ValueError, KeyError, TypeError):
-                continue
-            for key in ("primary", "secondary"):
-                w = rl.get(key) if isinstance(rl, dict) else None
-                if not isinstance(w, dict) or (w.get("window_minutes") or 0) < 7 * 24 * 60:
-                    continue
-                if (w.get("resets_at") or now + 1) < now:
-                    continue  # that window already reset
-                pct = w.get("used_percent")
-                if isinstance(pct, (int, float)):
-                    return float(pct)
     return None
 
 
@@ -4325,8 +4438,11 @@ def _codex_downgrade_warning(warning: str | None, job: str, effort: str) -> str:
 
 
 # ── state: one file per server process ────────────────────────────────────────────────
-def _codex_save() -> None:
-    """Mirror THIS server's jobs to its own 0600 file (atomic replace). Never breaks a job."""
+_codex_saved_snapshot: tuple | None = None
+
+def _codex_save() -> bool:
+    """Mirror changed jobs to the private snapshot, atomically."""
+    global _codex_saved_snapshot
     try:
         finished = [j for j in _codex_jobs.values() if j["status"] in _CODEX_TERMINAL]
         finished.sort(key=lambda j: j.get("finished_at") or 0)
@@ -4348,9 +4464,17 @@ def _codex_save() -> None:
                 for jid, j in _codex_jobs.items()
             },
         }
-        _write_json_atomic(_codex_state_file(), data)
+        path = _codex_state_file()
+        snapshot = (path, data["server"]["caps"], data["jobs"])
+        if snapshot != _codex_saved_snapshot or not os.path.exists(path):
+            _write_json_atomic(path, data)
+            _codex_saved_snapshot = snapshot
+        for job in _codex_jobs.values():
+            job.pop("persist_error", None)
+        return True
     except OSError as e:
         persist_failed(_codex_jobs, "codex", e)
+        return False
 
 
 def _codex_recover(j: dict) -> None:
@@ -4407,7 +4531,9 @@ def _codex_ensure_loaded() -> None:
     except OSError as e:
         logging.getLogger(__name__).warning("codex owner lock unavailable: %s", redacted_exception(e))
         _codex_owner_fh = None
-    changed = False
+    if _codex_owner_fh is None:
+        _codex_loaded = False
+        return
     for f in sorted(base.glob("jobs.*.json")):
         sid = f.name[len("jobs."):-len(".json")]
         if sid == _codex_sid:
@@ -4438,21 +4564,17 @@ def _codex_ensure_loaded() -> None:
                         if j["status"] in ("queued", "running"):
                             _codex_recover(j)
                         _codex_jobs[jid] = j
-                        changed = True
             except Exception as e:  # noqa: BLE001 - a bad file must never break this server
                 logging.getLogger(__name__).warning("codex state file %s unusable: %s", f.name, redacted_exception(e))
                 bad = True
-            if bad:
-                _quarantine(f)  # keep the evidence, take it out of the way
-            else:
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
-            try:
-                (base / f"owner.{sid}.lock").unlink()
-            except OSError:
-                pass
+            if _codex_save():
+                if bad:
+                    _quarantine(f)
+                else:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
         finally:
             lk.close()
     try:  # per-job sqlite dirs a SIGKILLed server could not remove
@@ -4461,8 +4583,6 @@ def _codex_ensure_loaded() -> None:
                 shutil.rmtree(d, ignore_errors=True)
     except OSError:
         pass
-    if changed:
-        _codex_save()
 
 
 def _codex_fail_queued(err: Exception) -> None:
@@ -4524,12 +4644,16 @@ def _codex_pump(from_ticker: bool = False) -> None:
         return
     now = time.time()
     running = [j for j in _codex_jobs.values() if j["status"] == "running"]
-    busy = {j.get("root") or j["workdir"] for j in running}
     n = len(running)
     for jid in list(_codex_queue):
         j = _codex_jobs.get(jid)
         if j is None or j["status"] != "queued":
             _codex_queue.remove(jid)
+            continue
+        if time.monotonic() >= _codex_rt.get(jid, {}).get("deadline", float("inf")):
+            j.update(status="timeout", queue_reason=None, error="codex timeout in queue", finished_at=now)
+            _codex_queue.remove(jid)
+            _codex_rt[jid]["task"] = ""
             continue
         if gate["state"] == "auth_failed":
             j["queue_reason"] = "auth_failed"
@@ -4546,11 +4670,9 @@ def _codex_pump(from_ticker: bool = False) -> None:
             j["queue_reason"] = "adaptive_cap" if gate["adaptive"] else "global_cap"
             continue
         root = j.get("root") or j["workdir"]
-        if root in busy:
-            j["queue_reason"] = "workspace_busy"
-            continue
         try:
-            locks = _codex_try_locks(j["workdir"], (j.get("project") or j["workdir"], root), gate)
+            locks = _codex_try_locks(j["workdir"], (j.get("project") or j["workdir"], root), gate,
+                                     **({"read_only": True} if j.get("sandbox") == "read-only" else {}))
         except CodexLockError as e:
             _codex_fail_queued(e)
             break
@@ -4558,7 +4680,6 @@ def _codex_pump(from_ticker: bool = False) -> None:
             j["queue_reason"] = "waiting_for_slot"
             continue
         _codex_queue.remove(jid)
-        busy.add(root)
         n += 1
         _codex_start(jid, locks)
     _codex_save()
@@ -4616,7 +4737,8 @@ def _codex_apply_result(jid: str, j: dict, rt: dict, res: dict) -> None:
         except CodexLockError as e:
             j["status"], j["error"] = "failed", f"{err}; {redacted_exception(e)}"
             return
-        if delay is None:
+        if (delay is None or res.get("made_progress") or res.get("final_response")
+                or time.monotonic() + delay >= rt.get("deadline", float("inf"))):
             j["status"] = "failed"
             j["error"] = f"codex throttled (429) tras {j.get('retry_count', 0)} reintentos: {err}"
             return
@@ -4647,15 +4769,23 @@ async def _codex_runner(jid: str) -> None:
             rt["last_save"] = now
             _codex_save()
 
-    wd = asyncio.get_running_loop().create_task(_codex_watchdog(jid, j["timeout_s"]))
+    deadline = rt.get("deadline", time.monotonic() + j["timeout_s"])
+    wd = asyncio.get_running_loop().create_task(_codex_watchdog(jid, max(0, deadline - time.monotonic())))
     try:
-        await _codex_stagger()
-        res = await _run_codex_job(
-            rt["task"], j["model"], j["effort"], j["workdir"], j["sandbox"],
-            j["timeout_s"], on_proc=on_proc, pass_fds=tuple(h.fileno() for h in rt.get("locks") or ()),
-            job_id=jid, on_activity=on_activity,
-        )
+        async with asyncio.timeout_at(deadline):
+            await _codex_stagger()
+            res = await _run_codex_job(
+                rt["task"], j["model"], j["effort"], j["workdir"], j["sandbox"],
+                max(0, deadline - time.monotonic()), on_proc=on_proc,
+                pass_fds=tuple(h.fileno() for h in rt.get("locks") or ()),
+                job_id=jid, on_activity=on_activity,
+            )
         _codex_apply_result(jid, j, rt, res)
+    except TimeoutError:
+        proc = rt.get("proc")
+        if proc is not None:
+            _kill_process_group(proc)
+        j.update(status="timeout", error="codex timeout")
     except asyncio.CancelledError:
         if j.get("watchdog_fired"):
             j["status"], j["error"] = "timeout", f"codex timeout (watchdog) tras {j['timeout_s']}s"
@@ -4819,8 +4949,8 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
         except ValueError as e:
             errors.append({"index": i, "error": str(e)})
             continue
-        planned.append({"index": i, "task": prompt, "why": why, "tag": tag,
-                        "timeout_s": timeout_s, "sandbox": sandbox, "model": model,
+        planned.append({"index": i, "task": prompt, "task_preview": task.strip()[:80],
+                        "why": why, "tag": tag, "timeout_s": timeout_s, "sandbox": sandbox, "model": model,
                         "effort": effort, "workdir_abs": workdir_abs,
                         "ident": _codex_identity(workdir_abs)})
     # Check each distinct tag after async validation, before publishing any jobs.
@@ -4849,7 +4979,8 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
             _codex_pump()  # older queued jobs go first
             if not _codex_queue and gate["state"] == "ok":
                 for i, p in enumerate(planned):
-                    reserved[i] = _codex_try_locks(p["workdir_abs"], p["ident"], gate)
+                    reserved[i] = _codex_try_locks(p["workdir_abs"], p["ident"], gate,
+                                                   **({"read_only": True} if p["sandbox"] == "read-only" else {}))
         except CodexLockError as e:
             _drop_reservations()
             return {"success": False, "error": f"admisión cerrada (fail closed): {redacted_exception(e)}"}
@@ -4877,12 +5008,13 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
             "id": jid, "status": "queued", "model": p["model"], "effort": effort,
             "why": p["why"], "tag": p["tag"],
             "workdir": os.path.realpath(p["workdir_abs"]), "sandbox": p["sandbox"],
-            "timeout_s": p["timeout_s"], "task_preview": p["task"].strip()[:80],
+            "timeout_s": p["timeout_s"], "task_preview": p["task_preview"],
             "submitted_at": time.time(), "started_at": None, "finished_at": None,
             "pid": None, "error": None, "final_response": None,
             "project": p["ident"][0], "root": p["ident"][1], "retry_count": 0,
         }
-        _codex_rt[jid] = {"task": p["task"], "proc": None, "atask": None, "locks": None}
+        _codex_rt[jid] = {"task": p["task"], "proc": None, "atask": None, "locks": None,
+                          "deadline": time.monotonic() + p["timeout_s"]}
         if locks is not None:
             _codex_start(jid, locks)
         else:
@@ -4892,13 +5024,14 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
     for entry in jobs_out:
         job = _codex_jobs[entry["id"]]
         entry["status"] = job["status"]
-        if error := _codex_error(job):
+        if error := _codex_error(job) or job.get("persist_error"):
             entry["error"] = error
     ids = [e["id"] for e in jobs_out]
-    tag = planned[0]["tag"]
-    watch = watch_fields(ids, tag=tag) if tag and all(p["tag"] == tag for p in planned) else watch_fields(ids)
+    watch = watch_fields(ids)
     out = {"jobs": jobs_out, "max_concurrent": CODEX_MAX_CONCURRENT, "account": _codex_account_view(),
            **watch}
+    if any(_codex_jobs[jid].get("persist_error") for jid in ids):
+        out.update(success=False, error="codex_snapshot_unavailable")
     if warning:
         out["warning"] = warning
     return out
@@ -5070,12 +5203,14 @@ async def _validate_provider_url(url: str) -> tuple[bool, str]:
     except Exception:
         return False, "provider_url no parseable"
     if p.scheme not in ("http", "https"):
-        return False, f"esquema no permitido: {p.scheme!r} (usa http/https)"
+        return False, "provider_scheme_not_allowed"
+    if p.username is not None or p.password is not None:
+        return False, "provider_url_credentials_not_allowed"
     host = (p.hostname or "").lower()
     if not host:
         return False, "provider_url sin host"
     if host not in (_PROVIDER_ALLOWED_HOSTS or _LOOPBACK_HOSTS):
-        return False, f"host '{host}' no está en DELEGATE_PROVIDER_ALLOWED_HOSTS"
+        return False, "provider_host_not_allowed"
     return True, ""
 
 

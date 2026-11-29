@@ -127,24 +127,29 @@ def test_resolve_bash_timeout_clampea_el_arg_por_llamada():
 
 
 class _FakeProc:
-    """Proceso falso: communicate 'duerme' lo que el test quiera sin gastar reloj."""
+    """Model the pipes and exit status of a sandboxed shell."""
 
     def __init__(self, delay=0.0):
         self._delay = delay
         self.returncode = 0
-
-    async def communicate(self):
-        await asyncio.sleep(self._delay)
-        return b"ok\n", b""
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_data(b"ok\n")
+        self.stdout.feed_eof()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
+        self._waits = 0
 
     async def wait(self):
+        self._waits += 1
+        if self._waits == 1:
+            await asyncio.sleep(self._delay)
         return self.returncode
 
 
 def _patch_spawn(monkeypatch, proc):
     async def fake_spawn(*a, **k):
         return proc
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
 
 
 def test_run_bash_con_timeout_largo_deja_terminar_la_suite(tmp_path, monkeypatch):

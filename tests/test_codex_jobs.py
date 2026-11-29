@@ -18,7 +18,7 @@ if a == ["--version"]:
     print("codex-cli 0.169.0")
     sys.exit(0)
 out = a[a.index("-o") + 1]
-task = a[-1].splitlines()[0]
+task = (sys.stdin.read() if a[-1] == "-" else a[-1]).splitlines()[0]
 # task grammar: "sleep=<sec>;exit=<code>;say=<text>"
 kv = dict(p.split("=", 1) for p in task.split(";") if "=" in p)
 time.sleep(float(kv.get("sleep", "0")))
@@ -241,7 +241,7 @@ async def test_codex_context_and_tag_persist(fake):
         T(fake[1], tag="review-1"),
     ])
     ids = [entry["id"] for entry in result["jobs"]]
-    assert result["watch"] == "delegate-wait --tag review-1 --expect 2"
+    assert result["watch"] == "delegate-wait " + " ".join(ids)
     assert "Context file notes.txt:\nreview context" in server._codex_rt[ids[0]]["task"]
     assert server._codex_rt[ids[0]]["task"].endswith(_CARD)
     state = json.loads(Path(server._codex_state_file()).read_text())

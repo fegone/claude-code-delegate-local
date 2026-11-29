@@ -113,7 +113,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Batch queue allowance and progress heartbeat, in seconds. |
 | `DELEGATE_CONCURRENCY_DEFAULT` | 4 | HTTP pool size when no model bucket matches. |
 | `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Shared HTTP slots, lock directory, and retry interval in seconds. |
-| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 1 / 10 | Enable HTTP failover and set fallback slot wait in seconds. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 0 / 10 | Opt into HTTP failover and set fallback slot wait in seconds. |
 | `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Enable HTTP streaming and cache markers for supported models. |
 | `DELEGATE_RESEND_REASONING` | `auto` | Replay reasoning for DeepSeek in auto mode. Use `always` or `never` to override. |
 | `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Completion nudges and retained recent tool results. |
@@ -186,15 +186,15 @@ delegate-wait cx-example gm-example dsh-example
 delegate-wait --all --fail-fast --timeout 1800 --tag docs-refresh --expect 2
 ```
 
-Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fresh tag for each submission. Tasks in one submission can share a tag, and recently persisted tags are refused on reuse across submissions. Start the tag watcher in the same turn as submission with `--expect` set to the number of jobs you expect. Tag mode discovers at least that many matching jobs within the lookback window, which defaults to 10 minutes. Use the same state directory and lookback settings in the watcher and server.
+Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fresh tag for each submission. Tasks in one submission can share a tag, and recently persisted tags are refused on reuse across submissions. Use the ID-based watcher returned by submit to follow exactly that batch. Manual tag mode discovers at least `--expect` matching jobs within the lookback window, which defaults to 10 minutes. Use the same state directory and lookback settings in the watcher and server.
 
-`--all` holds output until all jobs finish. Add `--fail-fast` with `--all` to emit the first detected failure and exit without cancelling jobs. Text lines include a sanitized preview capped at 450 characters plus `[trunc]` when shortened. `--json` prints one object per line. Exit codes are 0 for all done, 1 for an unsuccessful terminal job, 2 if jobs are still missing after 30 seconds, and 3 when the watcher times out first. An exited owner can be reported as `lost`.
+`--all` holds output until all jobs finish. Add `--fail-fast` with `--all` to emit the first detected failure and exit without cancelling jobs. Text lines include a sanitized preview capped at 450 characters plus `[trunc]` when shortened. `--json` prints one object per line. Exit codes are 0 for all done, 1 for an unsuccessful terminal job, 2 if a job expires after consecutive missing scans (three for previously seen jobs, with a 30-second startup grace for undiscovered jobs), and 3 when the watcher times out first. An exited owner can be reported as `lost`.
 
 `poll_codex` shortens successful responses to 120 words and 900 characters before truncation notices. Use `full=True` for the 300-word and 4000-character limits. Codex failure text is capped at 4000 characters. Pollers expose persistence errors and truncation metadata when applicable. Use `full=True` for Codex account counters and effort justification, DSH concurrency limits, or short-run notices across all three pollers.
 
 ## Concurrency pools and failover
 
-HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. Configured failover chains can try another HTTP model on eligible failures or saturated pools. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains. Use `DELEGATE_FAILOVER=0` to disable HTTP failover.
+HTTP calls use the longest matching pool prefix. All `glm-*` aliases share six slots. `deepseek-v4-flash*`, `qwen-3-8-max*`, and `ornith*` each have six slots, and `local-*` has two. Use `DELEGATE_CONCURRENCY_<BUCKET>` to override a pool, with uppercase letters and underscores in place of punctuation. With `DELEGATE_FAILOVER=1`, saturated HTTP pools can try another model before work begins. `local-*`, `ornith*`, `codex*`, and `gpt-*` are excluded from those chains.
 
 Codex and dsh use shared global and per-project limits, with one concurrent job per checkout. Linked worktrees share the project limit. Use a separate worktree for each parallel editing task. Codex retries throttled async jobs up to three times and can temporarily reduce admission after repeated throttling. Antigravity has its own per-server queue and concurrency limits.
 
@@ -221,7 +221,7 @@ For HTTP routing, the prefixes `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax
 - Keep tasks scoped to a specific project directory and describe how to verify the result.
 - Keep prompts, files, context, and tags for cloud backends free of PHI, PII, and secrets. This is an operational rule. Workdir and sandbox checks do not inspect content for sensitive data.
 - Codex, Antigravity, and dsh reject workdirs that overlap any provider's default or overridden job state, including ancestors, descendants, and symlink targets. Codex and Antigravity also reject the filesystem root, the home directory, and protected home subdirectories.
-- The HTTP file tools confine paths to the workdir by default. The HTTP shell tool runs with the server user's permissions. Disable it with `DELEGATE_RUN_BASH=0` if you only need file tools. Explicit provider URLs must use HTTP(S). Without an allowlist, the URL guard blocks known metadata hosts and resolved link-local addresses.
+- The HTTP file tools confine paths to the workdir by default. The HTTP shell tool requires macOS Seatbelt. It uses private temp storage without network access, and review agents have read-only access to the checkout. Disable the shell with `DELEGATE_RUN_BASH=0`. Explicit provider URLs must use HTTP(S) and an allowlisted host. The default allowlist contains only loopback hosts.
 - Both Codex tools accept `context_file` under the workdir. Use a relative path to a readable regular UTF-8 file up to 64 KiB, with no symlink components or hard links. Its contents go into the prompt. Codex appends its standard socket instruction unless `preset="none"` or the task already contains the word `sockets`.
 
 ## Further reading

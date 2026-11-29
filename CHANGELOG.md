@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - HTTP agent commands always rerun and invalidate cached reads, as do file writes. Private protocol metadata stays out of provider requests.
 - Removed unused server code and made the backend probe safe to import. Corrected the documented batch and turn limits.
 
+- Confined HTTP agent commands with macOS Seatbelt and private per-dispatch temp storage. Review agents can only read the checkout. Agent definitions reject symlinks, and Gemini jobs use a private temp directory.
+- Gemini grants read access to the configured launcher file so scripts can start without sharing the temp directory. HTTP shell commands use closed stdin. Both reap leftover process-group members before waiting for output pipes to close.
+- Codex receives its prompt on stdin, including context files up to 64 KiB. Empty output files fall back to typed final messages, and verified read-only Codex jobs can share a checkout.
+- Submit returns ID-based watcher commands for tagged and untagged jobs. The watcher expires jobs after consecutive missing scans.
+- HTTP and Codex deadlines cover admission and execution. Retries stop after progress, and HTTP provider failover requires explicit opt-in.
+- Codex bounds version-probe output and refreshes the cached version when the launcher changes.
+- Persist adopted jobs before removing the old snapshot and only rewrite snapshots when state changes. DSH releases retained slots after confirming the launcher and its processes exited.
+- Suppressed raw provider error bodies and CLI diagnostics in tool errors. Bounded shell output and HTTP read pages, pruned tool history by byte budget, and cached quota log parsing by file modification time.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added (2026-11-24)

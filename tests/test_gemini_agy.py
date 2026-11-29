@@ -1042,7 +1042,7 @@ async def test_submit_tag_metadata_and_watch(wd, monkeypatch, second_tag):
         tasks[1]['tag'] = second_tag
     result = await gemini_jobs.JOBS.submit(tasks)
     ids = [job['id'] for job in result['jobs']]
-    expected = '--tag batch --expect 2' if second_tag == 'batch' else ' '.join(ids)
+    expected = ' '.join(ids)
     snapshot = read_jobs(ids)
     assert [snapshot[jid].get('tag') for jid in ids] == ['batch', second_tag]
     assert result['watch'] == 'delegate-wait ' + expected
@@ -1060,7 +1060,7 @@ async def test_submit_tag_reuse_across_calls(wd, monkeypatch, age):
     tagged = {'task': 'OK', 'workdir': wd, 'tag': 'batch'}
     untagged = {'task': 'OK', 'workdir': wd}
     first = await jobs.submit([tagged, tagged])
-    assert first['watch'] == 'delegate-wait --tag batch --expect 2'
+    assert first['watch'] == 'delegate-wait ' + ' '.join(job['id'] for job in first['jobs'])
     ids = {job['id'] for job in first['jobs']}
     if age:
         for jid in ids:

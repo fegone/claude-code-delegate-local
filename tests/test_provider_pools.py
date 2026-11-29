@@ -18,7 +18,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
+
 import server  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def enable_failover(monkeypatch):
+    monkeypatch.setenv("DELEGATE_FAILOVER", "1")
 
 GLM_ALIASES = [
     "glm-coding-plan",

@@ -22,7 +22,7 @@ if a == ["--version"]:
     print("codex-cli 0.169.0")
     sys.exit(0)
 out = a[a.index("-o") + 1]
-kv = dict(p.split("=", 1) for p in a[-1].splitlines()[0].split(";") if "=" in p)
+kv = dict(p.split("=", 1) for p in (sys.stdin.read() if a[-1] == "-" else a[-1]).splitlines()[0].split(";") if "=" in p)
 log = kv.get("log")
 if log:
     open(log, "a").write("S %f\\n" % time.time())
