@@ -12,8 +12,10 @@ Complete reference for all environment variables and supported backend setups.
 | `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | No | Where to look for global agents (tier 3 in the 3-tier lookup). |
 | `DELEGATE_STREAMING` | `1` | No | `0` reverts to classic request/response (no SSE). |
 | `DELEGATE_TURN_TIMEOUT` | `1800` | No | Hard per-turn wall-clock ceiling (s); a hit is retried as transient. |
-| `DELEGATE_LOCAL_MAX_TURNS` / `DELEGATE_CLOUD_MAX_TURNS` | `25` / `25` | No | Auto `max_turns` per backend class. Local floor is 25 (2026-07-03 benchmark). |
-| `DELEGATE_MAX_BATCH_SIZE` | `2` | No | Max tasks per `delegate_batch` call. |
+| `DELEGATE_LOCAL_MAX_TURNS` / `DELEGATE_CLOUD_MAX_TURNS` | `25` / `60` | No | Auto `max_turns` per backend class. Local floor is 25 (2026-07-03 benchmark). |
+| `DELEGATE_HARD_MAX_TURNS` | `150` | No | Maximum turns per HTTP agent task. |
+| `DELEGATE_TOOL_PROFILE` | `full` | No | Set to `async` for the CLI job tools and gateway status. |
+| `DELEGATE_MAX_BATCH_SIZE` | `12` | No | Max tasks per `delegate_batch` call. |
 | `DELEGATE_ALLOW_PATH_ESCAPE` | `0` | No | `1` disables the workdir confinement on `read_file`/`write_file` (legacy behaviour). |
 | `DELEGATE_RUN_BASH` | `1` | No | `0` disables the `run_bash` agent tool. |
 | `DELEGATE_RUN_BASH_TIMEOUT` / `DELEGATE_RUN_BASH_CONCURRENCY` | `120` / `4` | No | `run_bash` per-call timeout (s) and max concurrent shells. |
@@ -386,10 +388,10 @@ The body (after the second `---`) becomes the agent's system prompt body. Anythi
 
 | Caller param | Default | Hard cap | When to change |
 |---|---|---|---|
-| `max_turns` | auto: 25 local / 25 cloud | 40 | Auto-resolved by backend (`local-*` → 25 per 2026-07-03 benchmark, cloud → 25). Lower for short single-shot tasks (3-5). Raise for complex multi-step debugging (up to 40). |
+| `max_turns` | auto: 25 local / 60 cloud | 150 | Auto-resolved by backend (`local-*` → 25 per 2026-07-03 benchmark, cloud → 60). Lower for short single-shot tasks (3-5). Raise for complex multi-step debugging. |
 | `max_tokens` | 65536 (model-aware; `-max` → 150000) | provider-dependent (clamped) | Lower if your backend errors out. Raise if you see `stop_reason=max_tokens` truncating output. |
 
-`max_tokens` is set inside `_call_backend()` and isn't currently exposed as a tool parameter — if you need per-call control, modify the tool signature.
+Pass `max_tokens` directly to the HTTP agent tools or in each batch task to override automatic selection.
 
 ## Security considerations
 

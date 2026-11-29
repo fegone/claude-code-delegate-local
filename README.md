@@ -105,6 +105,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_VK_CODE` | Unset | Virtual keys for the local and other model routes, respectively. |
 | `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` | 16384 | Output token cap on the local Bifrost route. |
 | `DELEGATE_PROVIDER_ALLOWED_HOSTS` | Unset | Comma-separated host allowlist for explicit provider calls. |
+| `DELEGATE_TOOL_PROFILE` | `full` | Tool catalog. Set to `async` to expose only the nine CLI job tools and `local_backend_status`. |
 | `DELEGATE_LOCAL_MAX_TURNS`, `DELEGATE_CLOUD_MAX_TURNS`, `DELEGATE_HARD_MAX_TURNS` | 25 / 60 / 150 | Automatic local and cloud turn budgets, then the hard ceiling. |
 | `DELEGATE_MAX_BATCH_SIZE` | 12 | Maximum tasks per HTTP batch. |
 | `DELEGATE_TURN_TIMEOUT`, `DELEGATE_DISPATCH_TIMEOUT` | 1800 / 3600 | Per-call and dispatch time budgets in seconds. |
@@ -161,7 +162,9 @@ Set these variables in the Claude Code MCP environment.
 | `poll_dsh` | Fetch DeepSeek Harness job status and output by ID. |
 | `cancel_dsh` | Cancel a queued or running DeepSeek Harness job owned by this server. |
 
-The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults are 25 local turns and 60 cloud turns, with a hard ceiling of 150. `delegate_batch` accepts up to 12 tasks by default and caps each final response at 900 characters unless you pass `full=True`.
+The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults are 25 local turns and 60 cloud turns, with a hard ceiling of 150. `delegate_batch` accepts up to 12 tasks by default and caps each final response at 900 characters unless you pass `full=True`. Pass `full=True` to include per-task telemetry and nudge replies.
+
+HTTP agent shell calls always rerun. File writes and shell calls invalidate cached reads. Provider requests omit internal message metadata.
 
 ## Backends and model families
 
@@ -174,7 +177,7 @@ The HTTP agent tools accept `max_turns=0` for automatic selection. The defaults 
 
 1. Call `submit_codex`, `submit_gemini`, or `submit_dsh` with a list of task objects. A successful submission returns job IDs and a `watch` command while jobs are queued or running.
 2. Run that command with Claude Code's Monitor tool or background Bash. The watcher reads local job snapshots and prints a line as each job finishes. The MCP server itself sends no completion notification.
-3. Use the corresponding `poll_*` for details and `cancel_*` to stop jobs owned by the current server. Review the work and run the project's checks before integrating it. A `done` status reports successful execution.
+3. The Monitor line includes the final status, elapsed time, and result preview. Poll with `full=True` only when the preview says `[trunc]`. Use `cancel_*` to stop jobs owned by the current server. Review the work and run the project checks before integrating it.
 
 Each object includes `task` and can set `workdir` and `timeout_s`. The default workdir is `.`. Codex accepts `model`, `effort`, and `sandbox` (`workspace-write` by default). Antigravity accepts `family` and `effort`. dsh requires `model`.
 
@@ -187,7 +190,7 @@ Give each task an optional `tag` in the form `[a-z0-9][a-z0-9-]{0,39}`. Use a fr
 
 `--all` holds output until all jobs finish. Add `--fail-fast` with `--all` to emit the first detected failure and exit without cancelling jobs. Text lines include a sanitized preview capped at 450 characters plus `[trunc]` when shortened. `--json` prints one object per line. Exit codes are 0 for all done, 1 for an unsuccessful terminal job, 2 if jobs are still missing after 30 seconds, and 3 when the watcher times out first. An exited owner can be reported as `lost`.
 
-`poll_codex` shortens successful responses to 120 words and 900 characters before truncation notices. Use `full=True` for the 300-word and 4000-character limits. Codex failure text is capped at 4000 characters. Pollers expose persistence errors and truncation metadata when applicable.
+`poll_codex` shortens successful responses to 120 words and 900 characters before truncation notices. Use `full=True` for the 300-word and 4000-character limits. Codex failure text is capped at 4000 characters. Pollers expose persistence errors and truncation metadata when applicable. Use `full=True` for Codex account counters and effort justification, DSH concurrency limits, or short-run notices across all three pollers.
 
 ## Concurrency pools and failover
 

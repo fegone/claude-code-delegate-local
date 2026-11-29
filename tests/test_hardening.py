@@ -711,12 +711,16 @@ def test_delegate_batch_can_return_full_text(monkeypatch):
     message = "x" * 1200
 
     async def dispatch(**kwargs):
-        return {"success": True, "final_response": message}
+        return {"success": True, "final_response": message, "nudge_reply": "done", "tokens_in": 42}
 
     monkeypatch.setattr(server, "_dispatch_bounded", dispatch)
     tasks = [{"agent_name": "worker", "task": "write"}]
     batch = getattr(server.delegate_batch, "fn", server.delegate_batch)
-    short = run_coro(batch(tasks))["results"][0]["final_response"]
+    compact = run_coro(batch(tasks))["results"][0]
+    assert "nudge_reply" not in compact and "tokens_in" not in compact
+    short = compact["final_response"]
     assert len(short) == 900
     assert short.endswith(" [trunc]")
-    assert run_coro(batch(tasks, full=True))["results"][0]["final_response"] == message
+    full = run_coro(batch(tasks, full=True))["results"][0]
+    assert full["final_response"] == message
+    assert full["nudge_reply"] == "done" and full["tokens_in"] == 42

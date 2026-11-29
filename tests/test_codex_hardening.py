@@ -43,14 +43,12 @@ def env(tmp_path, monkeypatch):
     sessions.mkdir()
     monkeypatch.setattr(server, "CODEX_BIN", str(exe))
     monkeypatch.setattr(server, "CODEX_STATE_DIR", str(state), raising=False)
-    monkeypatch.setattr(server, "CODEX_JOBS_FILE", str(tmp_path / "legacy.json"))
     monkeypatch.setattr(server, "CODEX_SESSIONS_DIR", str(sessions), raising=False)
     monkeypatch.setattr(server, "CODEX_MAX_CONCURRENT", 4)
     monkeypatch.setattr(server, "CODEX_MAX_PER_PROJECT", 4)
     monkeypatch.setattr(server, "CODEX_STAGGER_S", 0.0)
     for k, v in {
         "DELEGATE_CODEX_BIN": str(exe), "DELEGATE_CODEX_STATE_DIR": str(state),
-        "DELEGATE_CODEX_JOBS_FILE": str(tmp_path / "legacy.json"),
         "DELEGATE_CODEX_SESSIONS_DIR": str(sessions), "DELEGATE_LOG": "0",
         "DELEGATE_CODEX_STAGGER_S": "0",
         "PYTHONPATH": ROOT,

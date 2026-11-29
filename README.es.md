@@ -105,6 +105,7 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_VK_CODE` | Sin configurar | Claves virtuales para la ruta local y la de los demás modelos, respectivamente. |
 | `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` | 16384 | Tope de tokens de salida en la ruta local de Bifrost. |
 | `DELEGATE_PROVIDER_ALLOWED_HOSTS` | Sin configurar | Lista de hosts permitidos para llamadas explícitas, separados por comas. |
+| `DELEGATE_TOOL_PROFILE` | `full` | Catálogo de herramientas. Usa `async` para exponer solo las nueve herramientas de tareas CLI y `local_backend_status`. |
 | `DELEGATE_LOCAL_MAX_TURNS`, `DELEGATE_CLOUD_MAX_TURNS`, `DELEGATE_HARD_MAX_TURNS` | 25 / 60 / 150 | Presupuestos automáticos de turnos para modelos locales y de nube, seguidos del tope absoluto. |
 | `DELEGATE_MAX_BATCH_SIZE` | 12 | Máximo de tareas por lote HTTP. |
 | `DELEGATE_TURN_TIMEOUT`, `DELEGATE_DISPATCH_TIMEOUT` | 1800 / 3600 | Límites de tiempo por llamada y por ejecución, en segundos. |
@@ -161,7 +162,9 @@ Define estas variables en el entorno MCP de Claude Code.
 | `poll_dsh` | Consulta el estado y la salida de las tareas de DeepSeek Harness por identificador. |
 | `cancel_dsh` | Cancela una tarea de DeepSeek Harness en cola o en ejecución que pertenece a este servidor. |
 
-Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el límite automáticamente. Los valores predeterminados son 25 turnos para modelos locales y 60 para modelos en la nube, con un tope absoluto de 150. `delegate_batch` acepta hasta 12 tareas de forma predeterminada y limita cada respuesta final a 900 caracteres, salvo que indiques `full=True`.
+Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el límite automáticamente. Los valores predeterminados son 25 turnos para modelos locales y 60 para modelos en la nube, con un tope absoluto de 150. `delegate_batch` acepta hasta 12 tareas de forma predeterminada y limita cada respuesta final a 900 caracteres, salvo que indiques `full=True`. Usa `full=True` para incluir las métricas y las respuestas a repreguntas de cada tarea.
+
+Los agentes HTTP vuelven a ejecutar cada comando. Las escrituras y los comandos invalidan las lecturas en caché. Las solicitudes al proveedor omiten los metadatos internos de los mensajes.
 
 ## Backends y familias de modelos
 
@@ -174,7 +177,7 @@ Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el lími
 
 1. Llama a `submit_codex`, `submit_gemini` o `submit_dsh` con una lista de objetos de tarea. Si el envío se acepta, la llamada devuelve los identificadores y un comando `watch` mientras las tareas quedan en cola o en ejecución.
 2. Ejecuta ese comando con la herramienta Monitor de Claude Code o con Bash en segundo plano. El monitor lee los archivos locales de estado e imprime una línea al terminar cada tarea. El servidor MCP por sí solo no envía avisos de finalización.
-3. Usa el `poll_*` correspondiente para consultar detalles y `cancel_*` para detener tareas del servidor actual. Revisa el trabajo y ejecuta las comprobaciones del proyecto antes de integrarlo. El estado `done` indica que la ejecución terminó correctamente.
+3. La línea del monitor incluye el estado final, el tiempo transcurrido y una vista previa del resultado. Consulta con `full=True` solo si la vista previa dice `[trunc]`. Usa `cancel_*` para detener tareas del servidor actual. Revisa el trabajo y ejecuta las comprobaciones del proyecto antes de integrarlo.
 
 Cada objeto incluye `task` y puede indicar `workdir` y `timeout_s`. El directorio predeterminado es `.`. Codex admite `model`, `effort` y `sandbox` (`workspace-write` de forma predeterminada). Antigravity admite `family` y `effort`. dsh requiere `model`.
 
@@ -187,7 +190,7 @@ Cada tarea admite una etiqueta opcional `tag` con el formato `[a-z0-9][a-z0-9-]{
 
 `--all` retiene la salida hasta que terminen todas las tareas. Agrega `--fail-fast` con `--all` para mostrar el primer fallo detectado y salir sin cancelar tareas. Las líneas de texto incluyen una vista previa depurada de hasta 450 caracteres y agregan `[trunc]` si se recortó. `--json` imprime un objeto por línea. Los códigos de salida son 0 si todas terminaron correctamente, 1 si alguna terminó sin éxito, 2 si todavía faltan tareas después de 30 segundos y 3 si vence primero el plazo del monitor. Si termina el proceso propietario, sus tareas pueden aparecer como `lost`.
 
-`poll_codex` recorta las respuestas exitosas a 120 palabras y 900 caracteres antes de agregar avisos de truncamiento. Usa `full=True` para aplicar los límites de 300 palabras y 4000 caracteres. El texto de error de Codex tiene un tope de 4000 caracteres. Las consultas muestran errores de persistencia y metadatos de truncamiento cuando corresponde.
+`poll_codex` recorta las respuestas exitosas a 120 palabras y 900 caracteres antes de agregar avisos de truncamiento. Usa `full=True` para aplicar los límites de 300 palabras y 4000 caracteres. El texto de error de Codex tiene un tope de 4000 caracteres. Las consultas muestran errores de persistencia y metadatos de truncamiento cuando corresponde. Usa `full=True` para ver los contadores de cuota y el motivo del esfuerzo de Codex, los límites de concurrencia de DSH o los avisos de ejecuciones breves de las tres CLI.
 
 ## Concurrencia y modelos de respaldo
 

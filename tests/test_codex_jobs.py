@@ -246,7 +246,11 @@ async def test_codex_context_and_tag_persist(fake):
     assert server._codex_rt[ids[0]]["task"].endswith(_CARD)
     state = json.loads(Path(server._codex_state_file()).read_text())
     assert state["jobs"][ids[0]]["tag"] == "review-1"
-    job = (await server.poll_codex(ids))["jobs"][0]
+    compact = await server.poll_codex(ids)
+    assert "account" not in compact and "why" not in compact["jobs"][0]
+    detailed = await server.poll_codex(ids, full=True)
+    assert "account" in detailed
+    job = detailed["jobs"][0]
     assert job["why"] == "Review changes"
     assert job["tag"] == "review-1"
 

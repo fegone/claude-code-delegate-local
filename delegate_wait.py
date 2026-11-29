@@ -26,6 +26,8 @@ def format_job(job: dict) -> str:
     preview = safe_text(job.get('final_response') or job.get('error') or '', 451)
     if len(preview) > 450:
         preview = preview[:450].rstrip() + ' [trunc]'
+    elif job.get('truncated') and not preview.endswith('[trunc]'):
+        preview = f"{preview} [trunc]".lstrip()
     line = (f"{field(job['id'])} {field(str(job['status']).upper())} ({field(job.get('model') or '-')}, "
             f"{field(format(job.get('elapsed_s', 0), '.1f'))}s)")
     if job.get('failure_kind'):

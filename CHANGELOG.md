@@ -4,6 +4,13 @@ All notable changes to `delegate-local` are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+- Added the opt-in `DELEGATE_TOOL_PROFILE=async` catalog for CLI job tools and gateway status. Shortened tool documentation in both profiles.
+- Monitor completion previews flag recorded truncation with `[trunc]`. Poll with `full=True` for extra diagnostics. Batch results include telemetry and nudge replies on the same opt-in.
+- HTTP agent commands always rerun and invalidate cached reads, as do file writes. Private protocol metadata stays out of provider requests.
+- Removed unused server code and made the backend probe safe to import. Corrected the documented batch and turn limits.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added (2026-11-24)
