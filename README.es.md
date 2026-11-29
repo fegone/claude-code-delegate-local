@@ -48,7 +48,7 @@ Reinicia Claude Code después de registrar el servidor MCP o modificarlo. Instal
 
 ## Configuración
 
-Define estas variables en el entorno MCP de Claude Code. Agrega `DELEGATE_LOCAL_KEY` si tu backend requiere autenticación. Para un gateway remoto, sustituye `http://<your-host>:4000/v1/messages` por tu propia URL. Los alias de modelos deben existir en el backend configurado.
+Define estas variables en el entorno MCP de Claude Code. Agrega `DELEGATE_LOCAL_KEY` si tu backend requiere autenticación. Para un gateway remoto, sustituye `https://<your-host>/v1/messages` por tu propia URL. Los alias de modelos deben existir en el backend configurado.
 
 | Variable | Valor predeterminado | Uso |
 | --- | --- | --- |
