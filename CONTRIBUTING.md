@@ -1,6 +1,6 @@
 # Contributing to claude-code-delegate-local
 
-Thanks for considering a contribution! This project is small and pragmatic — issues, PRs, and discussions are all welcome.
+Issues, pull requests, and discussions are welcome.
 
 ## Quick start for developers
 
@@ -14,7 +14,7 @@ Run a smoke test against a local backend:
 
 ```bash
 DELEGATE_LOCAL_KEY=your-key uv run python server.py
-# starts MCP on stdio — Ctrl+C to stop
+# Starts MCP on stdio. Press Ctrl+C to stop.
 ```
 
 Test the tools manually from a Python REPL:
@@ -27,11 +27,24 @@ print(asyncio.run(server.local_backend_status()))
 print(asyncio.run(server.list_local_agents()))
 ```
 
+## How suggestions are handled
+
+Start an idea in the Ideas category of [GitHub Discussions](https://github.com/fegone/claude-code-delegate-local/discussions) or open a [feature request](https://github.com/fegone/claude-code-delegate-local/issues/new?template=feature_request.yml).
+
+Maintainers use these labels to track suggestions.
+
+- `idea` for a proposal under consideration.
+- `needs-info` when more detail is needed.
+- `accepted` when maintainers approve the proposal.
+- `wontfix` when the proposal is declined.
+
+Accepted suggestions move forward through a pull request. Report security issues privately using the [security policy](SECURITY.md).
+
 ## Submitting changes
 
-1. **Open an issue first** if you're proposing a significant change. Avoids wasted work.
+1. For significant changes, start with a discussion or feature request.
 2. Fork the repo, create a feature branch (`feat/your-feature` or `fix/your-bug`).
-3. Keep PRs focused — one concern per PR.
+3. Keep each pull request focused on one change.
 4. Add a CHANGELOG entry under `[Unreleased]` if your change is user-visible.
 5. If you add a new model prefix to the dual-format routing, document it in `docs/CONFIGURATION.md`.
 
@@ -40,7 +53,7 @@ print(asyncio.run(server.list_local_agents()))
 - Python 3.11+ (matches the `.python-version` in the repo).
 - Type hints on public functions.
 - `httpx` for HTTP (already a dep).
-- Keep dependencies minimal — the whole point is a small footprint MCP.
+- Keep dependencies minimal to keep the MCP server small.
 - Match the existing module layout: helpers grouped by section with comment dividers (`# ────...`).
 
 ## Testing changes
@@ -54,11 +67,11 @@ No formal test suite yet (PRs welcome to add one). For now, the minimum bar befo
 
 ## Reporting bugs
 
-Open an issue with:
+Use the [bug report form](https://github.com/fegone/claude-code-delegate-local/issues/new?template=bug_report.yml). Include the relevant details below and redact secrets, private hosts and paths, and personal data.
 
 - Backend type (LiteLLM proxy / llama.cpp direct / Ollama / DeepSeek direct / etc.)
 - Model name as configured
-- The exact tool call (with secrets redacted) and the full response JSON
+- The tool call and relevant response JSON, both redacted
 - Server logs if available (`uv run python server.py` and copy stderr)
 
 For HTTP 4xx errors from the backend, the response body is usually the most informative part.

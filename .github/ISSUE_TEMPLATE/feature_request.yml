@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to delegate-local.
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: What change would you like to see?
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: What are you trying to do, and how would this change help?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What alternatives or workarounds have you considered?

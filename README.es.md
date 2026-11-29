@@ -9,6 +9,7 @@
 - [¿Para qué sirve?](#para-qué-sirve)
 - [Características](#características)
 - [Instalación rápida](#instalación-rápida)
+- [Elige un gateway](#elige-un-gateway)
 - [Configuración](#configuración)
 - [Herramientas expuestas](#herramientas-expuestas)
 - [Backends y familias de modelos](#backends-y-familias-de-modelos)
@@ -16,10 +17,10 @@
 - [Concurrencia y modelos de respaldo](#concurrencia-y-modelos-de-respaldo)
 - [Búsqueda de agentes en 3 niveles](#búsqueda-de-agentes-en-3-niveles)
 - [Enrutamiento automático según el modelo](#enrutamiento-automático-según-el-modelo)
-- [Ejemplo de proxy LiteLLM](#ejemplo-de-proxy-litellm)
 - [Buenas prácticas](#buenas-prácticas)
 - [Documentación adicional](#documentación-adicional)
 - [Cambios recientes](#cambios-recientes)
+- [Cómo contribuir](#cómo-contribuir)
 - [Licencia](#licencia)
 
 ## ¿Para qué sirve?
@@ -34,21 +35,60 @@
 
 ## Instalación rápida
 
-Usa Python 3.11 o posterior, uv y Claude Code. Desde la copia local del repositorio, ejecuta:
+Usa Python 3.11 o posterior, uv y Claude Code. Elige un gateway en la sección siguiente y ejecuta estos comandos desde la copia local del repositorio con sus variables de entorno en el comando de registro.
 
 ```bash
 uv sync --locked
 claude mcp add delegate-local \
   --scope user \
-  --env DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages \
   -- uv run --directory "$(pwd)" python server.py
 ```
 
 Reinicia Claude Code después de registrar el servidor MCP o modificarlo. Instala el monitor en tu PATH con `uv tool install --force .`. Comprueba que la terminal que usa Claude Code pueda ejecutar `delegate-wait --help`.
 
+## Elige un gateway
+
+| Gateway | Cuándo elegirlo | Qué configurar |
+| --- | --- | --- |
+| [Bifrost](https://github.com/maximhq/bifrost) (recomendado) | Gateway en Go diseñado para ofrecer baja latencia. El proyecto usa Bifrost en producción. | URL base, URL local opcional, modo de API y claves virtuales si se requieren. |
+| LiteLLM (predeterminado en el código) | Proxy en Python compatible con muchos proveedores. | Endpoint de mensajes y clave del proxy si se requiere. Parte del [ejemplo YAML de LiteLLM](examples/litellm.example.yaml). |
+
+Define las variables de abajo en el entorno del servidor MCP de Claude Code con `--env NAME=value` al registrar el servidor. Define `DELEGATE_LOCAL_MODEL` si necesitas otro alias de modelo predeterminado. El alias debe existir en el backend configurado.
+
+### Bifrost
+
+```dotenv
+DELEGATE_GATEWAY=bifrost
+DELEGATE_BIFROST_URL=https://bifrost.example.invalid
+DELEGATE_BIFROST_API=litellm
+```
+
+- `DELEGATE_BIFROST_URL` es obligatoria. Las dos variables de URL aceptan direcciones HTTP(S) con host y sin credenciales incrustadas.
+- Los alias `local-*` y `ornith*` usan `DELEGATE_BIFROST_LOCAL_URL` si está configurada y `DELEGATE_BIFROST_URL` en caso contrario. Se autentican con `DELEGATE_BIFROST_VK_LOCAL`. Los demás alias usan `DELEGATE_BIFROST_URL` y `DELEGATE_BIFROST_VK_CODE`. Configura las claves virtuales correspondientes si tu gateway las requiere. Las solicitudes envían la clave configurada como token Bearer y como `x-api-key`.
+- Con una URL base, el modo predeterminado `DELEGATE_BIFROST_API=litellm` envía los mensajes de Anthropic a `/litellm/v1/messages` y los alias con formato OpenAI a `/litellm/v1/chat/completions`. Si la base termina en `/litellm`, se agrega `/v1/messages`. Si ya es un endpoint completo que termina en `/v1/messages`, se usa tal cual para los mensajes de Anthropic. Define `DELEGATE_BIFROST_API=openai` para enviar todos los modelos que pasan por el gateway a `/v1/chat/completions` en la base seleccionada, quitando los sufijos de compatibilidad.
+- `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` limita los tokens de salida de los alias locales. Su valor predeterminado es `16384` y acepta enteros de `1` a `1000000`.
+
+Consulta el [ejemplo de entorno de Bifrost](examples/bifrost.env.example) para ver los ajustes opcionales. El [kit de Bifrost](https://github.com/fegone/delegate-bifrost-kit) incluye una configuración lista para usar e instaladores para macOS y WSL2.
+
+### LiteLLM
+
+```dotenv
+DELEGATE_GATEWAY=litellm
+DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages
+# DELEGATE_LOCAL_KEY=<clave-del-proxy>
+```
+
+LiteLLM se selecciona si el selector está vacío o sin configurar. `DELEGATE_LOCAL_URL` usa el endpoint de arriba de forma predeterminada. Las solicitudes con formato Anthropic usan ese endpoint directamente. Los alias con formato OpenAI usan `/v1/chat/completions` en la base derivada de ese endpoint. Define `DELEGATE_LOCAL_KEY` si tu proxy requiere autenticación. Las solicitudes la envían como token Bearer y como `x-api-key`. Configura las credenciales de los proveedores en el entorno del proxy.
+
+### Selección al iniciar y comprobaciones de estado
+
+Puedes definir `DELEGATE_GATEWAY_FILE` con una ruta no vacía para que el archivo tenga prioridad sobre `DELEGATE_GATEWAY` al iniciar. Usa un archivo regular que pertenezca al usuario del proceso MCP, con modo `0600`, sin enlace simbólico y con un máximo de 4096 bytes de JSON en UTF-8, como `{"selector":"bifrost"}` o `{"selector":"litellm"}`. Un archivo inválido o un selector activo desconocido impide el arranque.
+
+Ejecuta `local_backend_status` para comprobar el estado y los modelos disponibles para el alias predeterminado. LiteLLM consulta `/health/liveliness` y `/v1/models` en la base derivada. Bifrost consulta `/health` tras quitar el sufijo `/litellm` de esa base y consulta `/v1/models` en la base derivada. Con una URL base de Bifrost sin sufijos, la consulta de modelos usa `/litellm/v1/models` en ambos modos de API.
+
 ## Configuración
 
-Define estas variables en el entorno MCP de Claude Code. Agrega `DELEGATE_LOCAL_KEY` si tu backend requiere autenticación. Para un gateway remoto, sustituye `https://<your-host>/v1/messages` por tu propia URL. Los alias de modelos deben existir en el backend configurado.
+Define estas variables en el entorno MCP de Claude Code.
 
 | Variable | Valor predeterminado | Uso |
 | --- | --- | --- |
@@ -173,10 +213,6 @@ Las herramientas HTTP buscan la definición del agente en este orden:
 
 Para el enrutamiento HTTP, los prefijos `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax-`, `moonshot-`, `kimi-`, `grok-` y `mimo-` seleccionan el formato de chat de OpenAI. Los demás alias usan el formato de mensajes de Anthropic. Bifrost en modo `openai` usa el formato de chat en ambas rutas. De forma predeterminada, las solicitudes elegibles de DeepSeek reenvían el razonamiento entre turnos de herramientas.
 
-## Ejemplo de proxy LiteLLM
-
-Parte del [ejemplo de configuración de LiteLLM](examples/litellm.example.yaml). Define las credenciales del proveedor en el entorno del proxy, inicia el proxy y llama a `local_backend_status` para comprobar que tu alias esté disponible.
-
 ## Buenas prácticas
 
 - Limita cada tarea a un directorio específico del proyecto e indica cómo verificar el resultado.
@@ -194,6 +230,10 @@ Parte del [ejemplo de configuración de LiteLLM](examples/litellm.example.yaml).
 ## Cambios recientes
 
 La versión 0.8.0 cambia el modelo predeterminado y las reglas de cuota de Codex, incorpora archivos de contexto y seguimiento por etiquetas, acorta los resultados y amplía las familias de modelos de Antigravity. Consulta el [registro de cambios](CHANGELOG.md#080---2026-11-29).
+
+## Cómo contribuir
+
+Consulta la [guía de contribución](CONTRIBUTING.md) para reportar errores, proponer ideas y enviar pull requests. Reporta las vulnerabilidades de forma privada según la [política de seguridad](SECURITY.md).
 
 ## Licencia
 

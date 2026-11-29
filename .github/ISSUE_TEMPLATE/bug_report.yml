@@ -1,0 +1,32 @@
+name: Bug report
+description: Report unexpected behavior in delegate-local.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove secrets, private hosts and paths, and personal data.
+        Report vulnerabilities through the [security policy](https://github.com/fegone/claude-code-delegate-local/security/policy).
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect, and what happened?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest example that reproduces the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your delegate-local version or commit, OS, gateway or backend, and model alias if relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or error messages
+      render: text
