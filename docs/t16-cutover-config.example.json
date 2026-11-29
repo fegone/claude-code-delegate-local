@@ -10,7 +10,7 @@
   "selector_file": "/FILL/ABSOLUTE/PATH/delegate-gateway.json",
   "litellm_value": "litellm",
   "bifrost_value": "bifrost",
-  "reload_argv": ["/Users/felixgonzalez/dev/claude-delegate-local/scripts/reload-delegate.sh"],
+  "reload_argv": ["<path-to>/claude-delegate-local/scripts/reload-delegate.sh"],
   "health_url": "http://127.0.0.1:4000/health/liveliness",
   "rollback_probe": {
     "alias": "FILL_ROLLBACK_ALIAS",
