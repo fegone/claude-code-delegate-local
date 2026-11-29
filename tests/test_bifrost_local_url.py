@@ -7,7 +7,7 @@ from test_gateway_t09 import _bifrost_client, _load_server, run_coro, server
 
 
 CODE_URL = "http://127.0.0.1:4010"
-LOCAL_URL = "http://100.123.88.91:4011"
+LOCAL_URL = "http://100.64.0.10:4011"
 
 
 def _startup(monkeypatch, local_url=None):
@@ -85,7 +85,7 @@ def test_dispatch_uses_lane_url_without_provider_ssrf_guard(
 
 
 @pytest.mark.parametrize("url", [
-    "100.123.88.91:4011", "ftp://gateway", "http:///missing-host",
+    "100.64.0.10:4011", "ftp://gateway", "http:///missing-host",
     "http://user@gateway", "https://user:password@gateway", "http://[broken",
 ])
 def test_invalid_local_url_fails_at_startup(monkeypatch, url):
