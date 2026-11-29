@@ -1,16 +1,8 @@
 # claude-code-delegate-local
 
-> 🇪🇸 Español · [🇬🇧 English](README.md)
+[English](README.md) · Español
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
-[![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
-
-**Servidor MCP que delega subagentes de Claude Code a backends alternativos** — modelos locales (LM Studio, llama.cpp, Ollama, vLLM, LiteLLM), DeepSeek, MiniMax M3, GLM Coding Plan (Z.ai), AWS Bedrock, o cualquier endpoint compatible con OpenAI/Anthropic — sin perder tu sesión de orquestador en Claude Code.
-
-Pensado para usuarios que quieren mantener su sesión principal de Claude Code en Anthropic (plan Max o API) para orquestación, mientras descargan subagentes específicos a backends más baratos, más rápidos o que cumplen requisitos de privacidad (HIPAA, datos sensibles, offline).
-
----
+[![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## Índice
 
@@ -19,246 +11,190 @@ Pensado para usuarios que quieren mantener su sesión principal de Claude Code e
 - [Instalación rápida](#instalación-rápida)
 - [Configuración](#configuración)
 - [Herramientas expuestas](#herramientas-expuestas)
+- [Backends y familias de modelos](#backends-y-familias-de-modelos)
+- [Avisos al terminar](#avisos-al-terminar)
+- [Concurrencia y modelos de respaldo](#concurrencia-y-modelos-de-respaldo)
 - [Búsqueda de agentes en 3 niveles](#búsqueda-de-agentes-en-3-niveles)
-- [Routing automático según el modelo](#routing-automático-según-el-modelo)
-- [Soporte para modo "thinking"](#soporte-para-modo-thinking)
-- [Ejemplo: proxy LiteLLM](#ejemplo-proxy-litellm)
-- [Modelos validados](#modelos-validados)
+- [Enrutamiento automático según el modelo](#enrutamiento-automático-según-el-modelo)
+- [Ejemplo de proxy LiteLLM](#ejemplo-de-proxy-litellm)
 - [Buenas prácticas](#buenas-prácticas)
 - [Documentación adicional](#documentación-adicional)
-- [Advertencias](#advertencias)
+- [Cambios recientes](#cambios-recientes)
 - [Licencia](#licencia)
-
----
 
 ## ¿Para qué sirve?
 
-Imaginate que estás trabajando con Claude Code en un proyecto y quieres:
-
-- Que un subagente específico (por ejemplo `security-engineer`) corra en un **modelo local** para ahorrar tokens de tu plan Max, o porque trabajas con datos sensibles que no pueden salir de tu máquina.
-- Que otro subagente vaya a **DeepSeek** porque es 10× más barato y rápido para tareas grandes.
-- Que tu sesión principal de Claude Code **siga funcionando exactamente igual** — sin cambiar de comando, sin abrir un CLI alternativo, sin perder el plan Max.
-
-Eso es lo que hace `delegate-local`. Es un servidor MCP que se instala una sola vez y expone herramientas que tu orquestador puede invocar para enrutar subagentes específicos a cualquier backend que configures.
+`delegate-local` es un servidor MCP para Claude Code. Mantén Claude Code como orquestador y envía tareas individuales a un modelo local, una API en la nube, la CLI de Codex, la CLI de Google Antigravity o un lanzador de DeepSeek Harness.
 
 ## Características
 
-- ✅ **Tu plan Anthropic Max queda intacto.** Sin lanzar CLI separado tipo `ccr code`, sin cambiar comandos.
-- ✅ **Búsqueda de agentes en 3 niveles.** El mismo comando funciona en cualquier proyecto — encuentra `.claude/agents/<nombre>.md` del proyecto primero, luego `.claude/skills/<nombre>/SKILL.md`, luego el global en `~/.claude/agents/<nombre>.md`.
-- ✅ **Routing dual.** Auto-detecta si el modelo va a `/v1/messages` (formato Anthropic) o `/v1/chat/completions` (formato OpenAI) según el prefijo. Funciona con el modo "thinking" de DeepSeek de cajón.
-- ✅ **Tool calling completo.** Los agentes delegados tienen `read_file`, `write_file` y `run_bash` con la misma semántica de loop que los subagentes nativos de Claude Code.
+- Ejecuta agentes definidos en Markdown con herramientas de archivos y ejecución opcional de comandos mediante un backend HTTP.
+- Ejecuta agentes independientes en un lote síncrono o envía tareas a las CLI y monitorea su avance en segundo plano.
+- Comprueba el estado del backend y descubre las definiciones de agentes desde el orquestador.
 
 ## Instalación rápida
 
-Requiere [uv](https://github.com/astral-sh/uv) y Claude Code.
-
-```bash
-git clone https://github.com/fegone/claude-code-delegate-local.git
-cd claude-code-delegate-local
-uv sync
-
-# Registrar como MCP de Claude Code (scope user = global en todos los proyectos)
-claude mcp add delegate-local \
-  --scope user \
-  --env DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages \
-  --env DELEGATE_LOCAL_KEY=tu-api-key-del-backend \
-  --env DELEGATE_LOCAL_MODEL=local-qwen-3-6-35b \
-  -- uv run --directory $(pwd) python server.py
-```
-
-Reinicia Claude Code. El MCP expone 4 herramientas (ver abajo).
-
-## Configuración
-
-Todas las variables de entorno son opcionales; los valores por defecto asumen un proxy LiteLLM en `localhost:4000`.
-
-| Variable | Default | Descripción |
-|---|---|---|
-| `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | URL base del backend. Para modelos en formato OpenAI, el servidor reescribe automáticamente `/v1/messages` → `/v1/chat/completions`. |
-| `DELEGATE_LOCAL_KEY` | `""` (vacío) | Bearer token / API key. Se envía como `x-api-key` y `Authorization: Bearer <key>`. |
-| `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Alias del modelo por defecto cuando el caller no especifica uno. |
-| `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Dónde buscar las definiciones de agentes globales. |
-
-Ver [docs/CONFIGURATION.md](docs/CONFIGURATION.md) para detalles completos y ejemplos de configuración con LiteLLM, llama.cpp, Ollama, DeepSeek directo y AWS Bedrock.
-
-## Herramientas expuestas
-
-| Herramienta | Para qué sirve |
-|---|---|
-| `delegate_to_local_agent(agent_name, task, workdir, max_turns, model)` | Ejecuta un agente definido en un `.md` contra el backend default, con tool calling completo. `max_turns` default es **automático (v0.6.0)**: 15 para backends locales (`local-*`, MoE-A3B), 25 para cloud (MiniMax M3, DeepSeek, Sonnet/Opus). Pasar un valor explícito lo fuerza. Hard cap 40. |
-| `delegate_batch(tasks)` | **NUEVO v0.5.0** — Despacha hasta 4 tareas de agente en paralelo via `asyncio.gather`. Cada task es un dict `{agent_name, task, workdir?, max_turns?, model?, max_tokens?}`. Devuelve resultados por-task en orden de entrada. Reusar el mismo agent_name aprovecha KV-cache prefix reuse (~30-50% ahorro en prompt processing en llama.cpp local). |
-| `delegate_to_provider(provider_url, api_key, model, agent_name, task, ...)` | Ejecuta un agente contra un endpoint arbitrario (DeepSeek, OpenRouter, etc.) |
-| `delegate_to_codex(task, workdir, model, sandbox, timeout_s)` | Delega en el **Codex CLI** de OpenAI como agente autónomo, autenticado con la **suscripción de ChatGPT** (sin API key ni proxy). Codex edita archivos y corre shell en su sandbox; la herramienta ejecuta `codex exec` y devuelve el mensaje final. Modelo por defecto `gpt-6.1-sol` (pide codex-cli >= 0.159). Alias cortos: `sol` (gpt-6.2-sol desde el 2026-11-17, pide codex-cli >= 0.169), `astra`, `luna`, entre otros (lista completa en el README en inglés). Modelo en la nube: nunca para PHI. Env: `DELEGATE_CODEX_BIN`, `DELEGATE_CODEX_MODEL`. |
-| `submit_codex(tasks)` | Lanza una o varias corridas de Codex **sin esperar** y devuelve los ids al instante. Cada tarea: `{task, workdir, model, effort, sandbox, timeout_s}` (mismas reglas y alias que `delegate_to_codex`). Es atómico: se valida cada tarea antes de arrancar ninguna. Corren a la vez como máximo `DELEGATE_CODEX_MAX_CONCURRENT` (por defecto **8**) **entre todas las sesiones** y `DELEGATE_CODEX_MAX_PER_PROJECT` (por defecto **6**, mayor que 0 y no mayor que el tope global) por proyecto; el proyecto es el `git rev-parse --git-common-dir` canónico, así que todos los worktrees de un repo comparten un tope. Un job por checkout o raíz de worktree a la vez. Los cupos son archivos flock en `~/.codex-jobs/` (se cambia con `DELEGATE_CODEX_STATE_DIR`); si ese almacenamiento falla, el servidor **falla cerrado** y no corre nada. El resto espera en una cola FIFO (`DELEGATE_CODEX_MAX_QUEUE`, 32 por defecto). Los arranques se escalonan `DELEGATE_CODEX_STAGGER_S` (2,5 s por defecto). Cada corrida tiene su propio SQLite (`-c sqlite_home=`) y el login único sigue en `CODEX_HOME`, con `forced_login_method="chatgpt"`. El `timeout_s` de cada job cuenta desde que arranca y lo impone un watchdog. Los jobs mueren con el servidor; tras un SIGKILL, el siguiente arranque mata los huérfanos verificados (`killed_on_restart`). Cuota semanal leída de `~/.codex/sessions`: por encima de 85 % (`DELEGATE_CODEX_QUOTA_WARN`) añade un `warning` y no bloquea; solo rechaza si se define `DELEGATE_CODEX_QUOTA_REFUSE_PCT` y se supera, salvo `allow_over_quota=true`. `$HOME` y `/` se rechazan como workdir. |
-| `poll_codex(ids)` | Por job: `status`, `elapsed_s` y `final_response` recortado a ~300 palabras / 4000 caracteres; también informa de los jobs de **otros servidores vivos** (solo lectura). `done` solo significa que el CLI salió con 0: no es verificación. |
-| `cancel_codex(id)` | Saca de la cola un job en espera o mata el grupo de procesos de uno en marcha; siempre termina `cancelled` y libera sus locks. No hace nada sobre jobs terminados. |
-| `list_local_agents()` | Lista los agentes en `DELEGATE_LOCAL_AGENTS_DIR` con su metadata |
-| `local_backend_status()` | Health check + lista de modelos disponibles en el backend |
-
-### Operar jobs de Codex
-
-**Regla: un worktree por job.** Crea `git worktree add ../wt-<tarjeta> -b <tarjeta>` para cada tarjeta y
-pásalo como `workdir`. Dos jobs en un mismo checkout se serializan a propósito (se pisarían y pelearían
-por `index.lock`); los worktrees del mismo repo son checkouts separados pero comparten el tope por
-proyecto. Integra las ramas de una en una.
-
-**Subir los topes.** Los valores por defecto son 8 globales y 6 por proyecto. Se suben por variable de
-entorno, un escalón a la vez y solo tras un bloque de trabajo limpio en el escalón actual (pocos
-reintentos por `throttle`, ningún `auth_failed`, memoria bien): `DELEGATE_CODEX_MAX_CONCURRENT=12` (con
-`MAX_PER_PROJECT=8`), luego 16 y luego 20 (`MAX_PER_PROJECT=10`). Todos los servidores deben usar los
-mismos topes y el mismo `DELEGATE_CODEX_STATE_DIR`.
-
-**Estados.** `queued` (con `queue_reason`: `global_cap`, `adaptive_cap`, `workspace_busy`,
-`waiting_for_slot`, `throttle_cooldown`, `auth_failed`) · `running` · `done` (CLI con salida 0) ·
-`failed` (`failure_kind`: `quota`, `throttle` tras 3 reintentos, `infra`, `other`) · `timeout` ·
-`cancelled` · `auth_failed` (login inválido: correr `codex login`; la admisión se reanuda sola cuando
-cambia `auth.json`) · `lost` / `killed_on_restart` (murió el servidor dueño). Campos extra: `queued_s`,
-`retry_count`, `retry_in_s`, `last_activity_age_s`, `exit_code`, `session_id`, `owner` `{pid, sid,
-alive}`; la respuesta de `poll_codex` trae además `account` (`ok` / `cooldown` / `auth_failed` y los
-topes efectivos).
-
-**Manejo del 429.** codex-cli 0.159.2 no reintenta los 429 HTTP directos (`retry_429: false`), así que lo
-hace el servidor: un throttle abre un cooldown de toda la cuenta, compartido por todos los servidores
-(`shared.json` en el directorio de estado), respeta una pista tipo `Retry-After` si la salida la trae y
-si no espera 5/10/20/40/60 s con jitter, y reintenta el job hasta 3 veces (el prompt se repite desde el
-principio; el `session_id` queda anotado para inspección a mano). Tres throttles en 5 minutos reducen a
-la mitad los topes efectivos durante 10 minutos. La cuota agotada y los fallos de autenticación no se
-reintentan.
-
-**`done` no es "verificado".** Que Codex salga con 0 no dice si el cambio es correcto. Corre tú las
-pruebas del proyecto en el worktree del job (o en un runner aparte) y mergea solo lo que pase; las
-pruebas saltadas o restringidas por el sandbox cuentan como sin verificar.
-
-### Cambios de comportamiento (2026-10-13, reportados por Edgar)
-
-- **`DELEGATE_BATCH_TASK_TIMEOUT=0` (o negativo) = sin límite por tarea.** Antes `0` hacía fallar
-  cada tarea al instante. `delegate_batch` además emite latido de progreso cada
-  `DELEGATE_BATCH_HEARTBEAT_S` segundos (default 20) aunque ninguna tarea haya terminado, y una
-  subtarea cancelada ya no aborta a las demás.
-- **`delegate_to_provider` solo acepta loopback por defecto** (`127.0.0.1`, `localhost`, `::1`).
-  Para otros hosts hay que declararlos: `DELEGATE_PROVIDER_ALLOWED_HOSTS=api.deepseek.com,100.x.y.z`.
-  Lista explícita, sin comodín.
-- **Las herramientas dsh (`submit_dsh`, `poll_dsh`, `cancel_dsh`) quedan desactivadas sin
-  `DELEGATE_DSH_LAUNCHER`.** Ya no hay ruta por defecto: hay que apuntar al `dsh-herdr.sh` de confianza.
-- **`DELEGATE_FAILOVER=0` apaga el cambio de modelo** cuando el pool está lleno: la tarea espera o
-  falla en el modelo pedido. Con el default (`1`), el resultado trae `requested_model`, `model_used` y
-  `failover_note` cuando hubo cambio.
-
-### Nota sobre `delegate_batch` y sub-agentes
-
-Los sub-agentes de Claude Code lanzados con el tool nativo `Agent`/`Task` **NO heredan los MCP servers de la sesión padre**. Esto significa que `delegate_batch` (y cualquier otro tool MCP) solo se puede invocar desde la **sesión orquestadora principal**. Los sub-agentes que necesiten despacho paralelo al backend local deben usar `httpx.AsyncClient` + `asyncio.gather` directo contra el endpoint LiteLLM. Es una limitación arquitectónica de Claude Code, no del `delegate-local`.
-
-## Búsqueda de agentes en 3 niveles
-
-Cuando llamas `delegate_to_local_agent("webdev", ...)` con un `workdir`, el servidor busca la definición del agente en este orden:
-
-1. `<workdir>/.claude/agents/webdev.md` — **agente del proyecto** (máxima prioridad)
-2. `<workdir>/.claude/skills/webdev/SKILL.md` — **skill del proyecto** (ubicación alternativa para proyectos tipo SKILL)
-3. `~/.claude/agents/webdev.md` — **agente global** (fallback)
-
-Gana el primero que encuentre. La respuesta incluye `agent_source` para que el orquestador sepa qué scope se cargó. Eso permite que el mismo `delegate_to_local_agent("webdev", ...)` funcione en **cualquier** proyecto, recogiendo automáticamente las versiones específicas del proyecto cuando existen.
-
-## Routing automático según el modelo
-
-Los modelos con estos prefijos se enrutan a OpenAI `/v1/chat/completions`:
-
-- `deepseek-*`
-- `openai-*`
-- `gpt-*`
-- `qwen-*` (APIs externas de Qwen — los alias `local-qwen-*` van por Anthropic `/v1/messages`)
-
-Todo lo demás va a Anthropic `/v1/messages`. Internamente todo se normaliza a content blocks estilo Anthropic (text / tool_use / thinking) para que el loop del agente sea uniforme.
-
-> **GLM Coding Plan (Z.ai):** el alias `glm-coding-plan` **no** lleva prefijo `openai/gpt/deepseek/qwen`, así que va por Anthropic `/v1/messages` — que es lo que espera el endpoint compatible con Anthropic de Z.ai (`https://api.z.ai/api/anthropic`). Suscripción de tarifa plana con prompt-caching automático server-side. En LiteLLM usa el model code plano `anthropic/glm-5.2` — el sufijo `[1m]` (1M de contexto) da error contra ese endpoint aquí; solo vale cuando Claude Code apunta directo a Z.ai (ver [`examples/claude-glm.sh`](examples/claude-glm.sh)). Configuración: [docs/CONFIGURATION.md](docs/CONFIGURATION.md#activating-the-glm-coding-plan-zai).
-
-## Soporte para modo "thinking"
-
-Para modelos que emiten `reasoning_content` (DeepSeek V4, OpenAI estilo o1), el servidor lo preserva como un content block `{"type": "thinking", "thinking": "..."}` entre turns. Esto es **requerido** por LiteLLM y la mayoría de providers — si descartas el `reasoning_content` del mensaje del assistant en multi-turn, el siguiente request falla con `400 Bad Request`.
-
-`max_tokens` está en **65536** por defecto (es parámetro de la tool — el caller lo puede sobrescribir). El default alto es intencional para que los modelos en thinking mode tengan presupuesto para razonar y emitir contenido, y para que outputs grandes monolíticos (ej. archivos HTML completos con JS embebido) no se trunquen. Bájalo solo si tu backend tiene un cap más estricto.
-
-## Ejemplo: proxy LiteLLM
-
-`litellm/config.yaml` mínimo para usar con este MCP:
-
-```yaml
-model_list:
-  - model_name: local-qwen-3-6-35b
-    litellm_params:
-      model: openai/Qwen3-6-35B
-      api_base: http://localhost:8000/v1   # tu servidor llama.cpp / vLLM
-      api_key: sk-no-key-required
-
-  - model_name: deepseek-v4-flash
-    litellm_params:
-      model: deepseek/deepseek-chat
-      api_key: os.environ/DEEPSEEK_API_KEY
-
-  - model_name: bedrock-sonnet-4-6
-    litellm_params:
-      model: bedrock/anthropic.claude-sonnet-4-6-20260101-v1:0
-      aws_region_name: us-east-1
-```
-
-Luego corre `litellm --config config.yaml --port 4000` y apunta este MCP ahí.
-
-## Modelos validados
-
-| Backend | Modelo | Single-turn | Multi-turn |
-|---|---|:-:|:-:|
-| LiteLLM + llama.cpp | `local-qwen-3-6-35b` (Qwen3.6 35B-A3B) | ✅ | ✅ |
-| LiteLLM + DeepSeek API | `deepseek-v4-flash` | ✅ | ✅ |
-| LiteLLM + AWS Bedrock | `bedrock-sonnet-4-6`, `bedrock-llama4-*` | ✅ | ✅ |
-
-Tareas de validación: revisión de SQL injection (agente security-engineer), calculadora HTML (agente creative, 500-800 LOC monolítico), juego de Pac-Man (884 LOC monolítico de un solo shot).
-
-## Buenas prácticas
-
-⚠️ **Si despachás sprints multi-archivo a backends locales, leé esto antes.** Despachar 6+ archivos juntos en un solo dispatch produce `ReadTimeout` cuando el contexto satura el slot tras muchos turnos de tool calling. Dividir el trabajo y reusar el mismo agente en workers paralelos reduce ~60% del wall-clock y ~78% de los tokens.
-
-- 🎯 [docs/BEST-PRACTICES.md](docs/BEST-PRACTICES.md) — umbrales empíricos para dividir, reuse de KV-cache prefix en paralelo, prompts con scope acotado, tabla de ahorro estimado (en inglés)
-
-## Documentación adicional
-
-- 📐 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — cómo funciona internamente, diagramas, decisiones de diseño
-- ⚙️ [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — todas las variables, setup LiteLLM desde cero, **cómo añadir providers nuevos**
-- 💡 [docs/EXAMPLES.md](docs/EXAMPLES.md) — 7 casos de uso end-to-end con código copy-pasteable
-- 🔧 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — errores comunes, **lecciones aprendidas**, y una sección dedicada para IAs que ayudan con la configuración
-- 📋 [examples/litellm.example.yaml](examples/litellm.example.yaml) — config LiteLLM lista para usar con 9 providers (local + cloud)
-- 🤝 [CONTRIBUTING.md](CONTRIBUTING.md) — cómo contribuir
-- 📝 [CHANGELOG.md](CHANGELOG.md) — historial de versiones
-
-## Advertencias
-
-- **`run_bash` corre comandos shell dentro de `workdir` sin sandbox.** Confía en los agentes que delegues. Si delegas a un agente público no auditado, la herramienta puede leer/escribir donde el usuario que invoca tenga acceso. No hay aislamiento Docker por defecto.
-- **Caps (v0.6.0)**: `read_file` acepta `offset`/`limit` (rangos de línea) y devuelve hasta ~50KB por llamada con números de línea y un encabezado `[líneas N-M de TOTAL]` — pagina archivos grandes en vez de re-leer. `run_bash` corta stdout a 12KB y stderr a 4KB, timeout 120s.
-- **`max_turns` hard cap es 40.** Orquestaciones largas deberían diseñarse como múltiples llamadas delegate en vez de un loop único.
-
-## Licencia
-
-MIT. Ver [LICENSE](LICENSE).
-
-## Avisos al terminar
-
-`submit_codex`, `submit_gemini` y `submit_dsh` devuelven `watch` y `watch_hint`. **Ejecuta inmediatamente el comando exacto de `watch` con Monitor (o Bash `run_in_background`).** Es la única vía de aviso al terminar: nunca dependas de acordarte de consultar `poll_*`. El servidor MCP no despierta por sí solo a Claude Code.
-
-```bash
-delegate-wait cx-aaa gm-bbb dsh-ccc
-delegate-wait --all --timeout 1800 --json cx-aaa gm-bbb
-```
-
-Por defecto imprime y vacía una línea por job terminado; `--all` espera a todos; `--json` emite un objeto JSON por línea. Códigos de salida: 0 todos done, 1 algún fallo/cancelación/lost/reinicio, 2 id que nunca aparece en 30 s, 3 timeout del watcher. Se aplica el primer plazo alcanzado. Un dueño muerto se informa como LOST inmediatamente. Intervalo: 5 s (`DELEGATE_WAIT_INTERVAL`). Estado en `~/.codex-jobs`, `~/.gemini-jobs` y `~/.dsh-jobs`; si cambias `DELEGATE_{CODEX,GEMINI,DSH}_STATE_DIR`, usa el mismo valor en servidor y watcher.
-
-Los pollers muestran `persist_error` (también en stderr), `warnings` (`very_short_run`, y `empty_response` en Codex) y `truncated: true` con `final_response_length` (caracteres completos). Si no se puede escribir el estado, el watcher no recibe snapshots nuevos: revisa stderr/poll. Gemini conserva el jail; si rechaza la configuración git devuelve `failure_kind: jail_git_config` y la pista `run: git branch --unset-upstream`. Al reiniciar recupera los jobs interrumpidos como `killed_on_restart`: no se reanudan; este estado no prueba que todos los procesos hijos murieran. Revisa el workdir antes de reenviar.
-
-Instalación global desde este checkout:
+Usa Python 3.11 o posterior, uv y Claude Code. Desde la copia local del repositorio, ejecuta:
 
 ```bash
 uv sync --locked
-uv tool install --force .
-uv tool update-shell
-# Abre otra terminal para actualizar PATH.
-delegate-wait --help
+claude mcp add delegate-local \
+  --scope user \
+  --env DELEGATE_LOCAL_URL=http://localhost:4000/v1/messages \
+  -- uv run --directory "$(pwd)" python server.py
 ```
 
-Reinicia Claude Code: el servidor MCP se carga una sola vez por sesión. Mantén su comando MCP apuntando a este checkout.
+Reinicia Claude Code después de registrar el servidor MCP o modificarlo. Instala el monitor en tu PATH con `uv tool install --force .`. Comprueba que la terminal que usa Claude Code pueda ejecutar `delegate-wait --help`.
+
+## Configuración
+
+Define estas variables en el entorno MCP de Claude Code. Agrega `DELEGATE_LOCAL_KEY` si tu backend requiere autenticación. Para un gateway remoto, sustituye `http://<your-host>:4000/v1/messages` por tu propia URL. Los alias de modelos deben existir en el backend configurado.
+
+| Variable | Valor predeterminado | Uso |
+| --- | --- | --- |
+| `DELEGATE_LOCAL_URL` | `http://localhost:4000/v1/messages` | Endpoint de LiteLLM. |
+| `DELEGATE_LOCAL_KEY` | Sin configurar | Clave enviada como token Bearer y como `x-api-key`. |
+| `DELEGATE_LOCAL_MODEL` | `local-qwen-3-6-35b` | Alias HTTP predeterminado. |
+| `DELEGATE_LOCAL_CODING_MODEL` | `DELEGATE_LOCAL_MODEL` | Alias predeterminado para los agentes de programación reconocidos. |
+| `DELEGATE_LOCAL_AGENTS_DIR` | `~/.claude/agents` | Directorio global de agentes Markdown. |
+| `DELEGATE_GATEWAY` | `litellm` | Selecciona `litellm` o `bifrost`. |
+| `DELEGATE_GATEWAY_FILE` | Sin configurar | Reemplaza el selector al iniciar. Usa un archivo regular de tu propiedad con modo `0600` y contenido `{"selector":"bifrost"}` o su equivalente para LiteLLM. |
+| `DELEGATE_BIFROST_URL` | Sin configurar | URL base HTTP(S) de Bifrost, sin credenciales en la URL. |
+| `DELEGATE_BIFROST_LOCAL_URL` | `DELEGATE_BIFROST_URL` | URL base opcional para `local-*` y `ornith*`. |
+| `DELEGATE_BIFROST_API` | `litellm` | Usa rutas bajo `/litellm` o configura `openai` para usar `/v1/chat/completions` en las dos rutas. |
+| `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_VK_CODE` | Sin configurar | Claves virtuales para la ruta local y la de los demás modelos, respectivamente. |
+| `DELEGATE_BIFROST_LOCAL_MAX_TOKENS` | 16384 | Tope de tokens de salida en la ruta local de Bifrost. |
+| `DELEGATE_PROVIDER_ALLOWED_HOSTS` | Sin configurar | Lista de hosts permitidos para llamadas explícitas, separados por comas. |
+| `DELEGATE_LOCAL_MAX_TURNS`, `DELEGATE_CLOUD_MAX_TURNS`, `DELEGATE_HARD_MAX_TURNS` | 25 / 60 / 150 | Presupuestos automáticos de turnos para modelos locales y de nube, seguidos del tope absoluto. |
+| `DELEGATE_MAX_BATCH_SIZE` | 12 | Máximo de tareas por lote HTTP. |
+| `DELEGATE_TURN_TIMEOUT`, `DELEGATE_DISPATCH_TIMEOUT` | 1800 / 3600 | Límites de tiempo por llamada y por ejecución, en segundos. |
+| `DELEGATE_BATCH_TASK_TIMEOUT` | 4500 con los valores predeterminados | Plazo por tarea del lote en segundos. Por defecto suma el plazo de ejecución y el margen de cola. Usa `0` para desactivarlo. |
+| `DELEGATE_BATCH_QUEUE_GRACE`, `DELEGATE_BATCH_HEARTBEAT_S` | 900 / 20 | Margen de cola y frecuencia de avisos de progreso del lote, en segundos. |
+| `DELEGATE_CONCURRENCY_DEFAULT` | 4 | Tamaño del grupo HTTP cuando el modelo no coincide con un grupo específico. |
+| `DELEGATE_CROSS_PROCESS_SLOTS`, `DELEGATE_SLOT_DIR`, `DELEGATE_SLOT_POLL` | `1` / `~/.cache/claude-delegate-local/slots` / 0.5 | Cupos HTTP compartidos, directorio de bloqueos e intervalo de reintento en segundos. |
+| `DELEGATE_FAILOVER`, `DELEGATE_FAILOVER_GRACE` | 1 / 10 | Activa el modelo HTTP de respaldo y fija la espera de cupo en segundos. |
+| `DELEGATE_STREAMING`, `DELEGATE_PROMPT_CACHING` | 1 / 1 | Activa el streaming HTTP y los marcadores de caché en los modelos compatibles. |
+| `DELEGATE_RESEND_REASONING` | `auto` | Reenvía el razonamiento para DeepSeek en modo automático. Usa `always` o `never` para cambiarlo. |
+| `DELEGATE_MAX_NUDGES`, `DELEGATE_KEEP_TOOL_RESULTS` | 1 / 6 | Recordatorios de finalización y cantidad de resultados recientes de herramientas que se conservan. |
+| `DELEGATE_MAX_READ_FILE_BYTES`, `DELEGATE_MAX_WRITE_BYTES` | 64 MiB / 8 MiB | Límites de tamaño de archivo para las herramientas del agente HTTP. |
+| `DELEGATE_ALLOW_PATH_ESCAPE`, `DELEGATE_RUN_BASH` | 0 / 1 | Permite el acceso a archivos fuera del directorio de trabajo y activa la ejecución de comandos, respectivamente. |
+| `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Plazos para comandos locales y de nube y tope absoluto, en segundos. |
+| `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / sin configurar | Máximo de comandos simultáneos y variables adicionales para procesos hijos, separadas por comas. |
+| `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Registro de ejecuciones, ruta del registro y umbral de rotación. |
+| `DELEGATE_CODEX_BIN`, `DELEGATE_CODEX_MODEL`, `DELEGATE_CODEX_EFFORT` | `codex` / `gpt-6.2-sol` / `low` | Ejecutable, modelo y esfuerzo de Codex. |
+| `CODEX_HOME` | `~/.codex` | Directorio de configuración y autenticación de Codex. |
+| `DELEGATE_CODEX_STATE_DIR`, `DELEGATE_CODEX_SESSIONS_DIR` | `~/.codex-jobs` / `~/.codex/sessions` | Estado de tareas y registros de sesión usados para consultar la cuota. |
+| `DELEGATE_CODEX_MAX_CONCURRENT`, `DELEGATE_CODEX_MAX_PER_PROJECT`, `DELEGATE_CODEX_MAX_QUEUE` | 8 / 6 / 32 | Límites global, por proyecto y de tareas en cola. |
+| `DELEGATE_CODEX_STAGGER_S`, `DELEGATE_CODEX_LOCK_WAIT_S` | 2.5 / 600 | Intervalo entre inicios y espera de bloqueo de la llamada síncrona, en segundos. |
+| `DELEGATE_CODEX_QUOTA_WARN`, `DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT`, `DELEGATE_CODEX_QUOTA_REFUSE_PCT` | 65 / 70 / sin configurar | Umbrales de uso semanal para avisos, reducción de esfuerzo y rechazo de solicitudes. |
+| `DELEGATE_CODEX_ALLOW_DANGER`, `DELEGATE_CODEX_STDOUT_CAP` | 0 / 512 KiB | Habilita `danger-full-access` y fija el tamaño del búfer de salida estándar. |
+| `DELEGATE_AGY_BIN` | Sin configurar | Ruta opcional a la CLI de Antigravity. |
+| `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Habilitación requerida para Antigravity y control de su opción `--sandbox`. El aislamiento externo sigue activo. |
+| `DELEGATE_GEMINI_STATE_DIR` | `~/.gemini-jobs` | Estado de tareas de Antigravity. |
+| `DELEGATE_GEMINI_MAX_CONCURRENT`, `DELEGATE_GEMINI_MAX_QUEUE` | 4 / 32 | Límites de concurrencia y cola de Antigravity por servidor. |
+| `DELEGATE_DSH_LAUNCHER` | Sin configurar | Ruta al lanzador. Es obligatoria para usar las herramientas dsh. |
+| `DELEGATE_DSH_MODELS_FILE` | Ruta interna | Configura la ruta a tu lista de modelos permitidos. Consulta [el ejemplo](examples/dsh-models.json). |
+| `DELEGATE_DSH_STATE_DIR` | `~/.dsh-jobs` | Estado de tareas de DeepSeek Harness. |
+| `DELEGATE_DSH_MAX_CONCURRENT`, `DELEGATE_DSH_MAX_PER_PROJECT`, `DELEGATE_DSH_MAX_QUEUE` | 2 / 2 / 16 | Límites global, por proyecto y de tareas en cola. |
+| `DELEGATE_DSH_STAGGER_S`, `DELEGATE_DSH_KILL_GRACE_S` | 5 / 60 | Intervalo entre inicios y margen de cancelación, en segundos. |
+| `DELEGATE_WAIT_INTERVAL`, `DELEGATE_WAIT_TAG_LOOKBACK_S` | 5 / 600 | Intervalo de consulta y ventana de búsqueda por etiqueta, en segundos. La ventana también se usa al comprobar si una etiqueta ya se usó. |
+| `DELEGATE_TEST_ISOLATION`, `DELEGATE_TEST_ISOLATION_ROOT` | Sin configurar | Protección de almacenamiento para pruebas. Si existe la primera variable, la segunda debe indicar una ruta absoluta. |
+
+## Herramientas expuestas
+
+| Herramienta | Uso |
+| --- | --- |
+| `delegate_to_local_agent` | Ejecuta un agente definido en Markdown en el backend configurado y espera el resultado. |
+| `delegate_batch` | Ejecuta tareas de agentes Markdown en paralelo y devuelve los resultados en el orden de entrada. |
+| `delegate_to_provider` | Ejecuta un agente Markdown con una URL, una clave y un modelo explícitos. |
+| `list_local_agents` | Lista las definiciones de agentes globales y sus metadatos. |
+| `local_backend_status` | Comprueba el backend configurado y lista sus modelos disponibles. |
+| `delegate_to_codex` | Ejecuta una tarea con la CLI de Codex y espera el resultado. |
+| `submit_codex` | Envía tareas a Codex y devuelve sus identificadores y un comando de seguimiento. |
+| `poll_codex` | Consulta el estado y la salida de las tareas de Codex por identificador. |
+| `cancel_codex` | Cancela una tarea de Codex en cola o en ejecución que pertenece a este servidor. |
+| `delegate_to_gemini` | Ejecuta una tarea con la CLI de Antigravity y espera el resultado. |
+| `submit_gemini` | Envía tareas a Antigravity y devuelve sus identificadores y un comando de seguimiento. |
+| `poll_gemini` | Consulta el estado y la salida de las tareas de Antigravity por identificador. |
+| `cancel_gemini` | Cancela una tarea de Antigravity en cola o en ejecución que pertenece a este servidor. |
+| `submit_dsh` | Envía tareas a DeepSeek Harness y devuelve sus identificadores y un comando de seguimiento. |
+| `poll_dsh` | Consulta el estado y la salida de las tareas de DeepSeek Harness por identificador. |
+| `cancel_dsh` | Cancela una tarea de DeepSeek Harness en cola o en ejecución que pertenece a este servidor. |
+
+Las herramientas de agentes HTTP aceptan `max_turns=0` para seleccionar el límite automáticamente. Los valores predeterminados son 25 turnos para modelos locales y 60 para modelos en la nube, con un tope absoluto de 150. `delegate_batch` acepta hasta 12 tareas de forma predeterminada y limita cada respuesta final a 900 caracteres, salvo que indiques `full=True`.
+
+## Backends y familias de modelos
+
+- **HTTP.** Usa LiteLLM, Bifrost o un endpoint compatible explícito. Configura alias para inferencia local, por ejemplo con llama.cpp, o para proveedores en la nube como DeepSeek, Qwen, MiniMax, GLM y Bedrock.
+- **CLI de Codex.** Inicia sesión con ChatGPT mediante `codex login`. El valor predeterminado es `gpt-6.2-sol` con esfuerzo `low`. El servidor acepta `gpt-6.2-{sol,astra}`, `gpt-6.1-{sol,terra}`, `gpt-6-{sol,astra,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.5`, `gpt-5.4` y `gpt-5.4-mini`. Usa `sol` o `6.2-sol` para `gpt-6.2-sol`, `astra` o `6.2-astra` para `gpt-6.2-astra`, `terra` para `gpt-6.1-terra` y `luna` para `gpt-6-luna`. La versión mínima de la CLI es 0.169 para 6.2 y 0.159 para 6.1.
+- **CLI de Antigravity.** Instala `agy` e inicia sesión antes de usarlo. Requiere `sandbox-exec` de macOS y `DELEGATE_GEMINI_ALLOW_DANGER=1`. Los valores de `family` son `gemini` (predeterminado, `gemini-3.8-flash-*`), `sonnet` (`claude-sonnet-5-5-*`) y `argon`, `hydrogen`, `neon` o `carbon` (`gemini-4-<family>-*`). Cada familia admite `low`, `medium` (predeterminado) y `high`. Si se detecta un error de cuota, la respuesta puede incluir `quota_exhausted` y un modelo sugerido en `failover`.
+- **DeepSeek Harness.** Configura un lanzador y una lista de modelos permitidos. Cada tarea requiere `model`. Se rechazan los alias desconocidos, deshabilitados o que empiecen con `mimo` o `xiaomi`. El servidor lee el archivo `result.json` del lanzador e indica el directorio de ejecución para su revisión.
+
+## Avisos al terminar
+
+1. Llama a `submit_codex`, `submit_gemini` o `submit_dsh` con una lista de objetos de tarea. Si el envío se acepta, la llamada devuelve los identificadores y un comando `watch` mientras las tareas quedan en cola o en ejecución.
+2. Ejecuta ese comando con la herramienta Monitor de Claude Code o con Bash en segundo plano. El monitor lee los archivos locales de estado e imprime una línea al terminar cada tarea. El servidor MCP por sí solo no envía avisos de finalización.
+3. Usa el `poll_*` correspondiente para consultar detalles y `cancel_*` para detener tareas del servidor actual. Revisa el trabajo y ejecuta las comprobaciones del proyecto antes de integrarlo. El estado `done` indica que la ejecución terminó correctamente.
+
+Cada objeto incluye `task` y puede indicar `workdir` y `timeout_s`. El directorio predeterminado es `.`. Codex admite `model`, `effort` y `sandbox` (`workspace-write` de forma predeterminada). Antigravity admite `family` y `effort`. dsh requiere `model`.
+
+```bash
+delegate-wait cx-example gm-example dsh-example
+delegate-wait --all --fail-fast --timeout 1800 --tag docs-refresh --expect 2
+```
+
+Cada tarea admite una etiqueta opcional `tag` con el formato `[a-z0-9][a-z0-9-]{0,39}`. Usa una etiqueta nueva para cada envío. Las tareas de un mismo envío pueden compartir etiqueta. Si ya quedó registrada en un envío reciente, se rechaza su reutilización. Inicia el monitor por etiqueta en el mismo turno del envío y usa `--expect` para indicar cuántas tareas esperas. Este modo busca al menos esa cantidad de tareas con la misma etiqueta dentro de la ventana de búsqueda, que por defecto es de 10 minutos. Usa la misma configuración de directorios de estado y ventana de búsqueda en el servidor y en el monitor.
+
+`--all` retiene la salida hasta que terminen todas las tareas. Agrega `--fail-fast` con `--all` para mostrar el primer fallo detectado y salir sin cancelar tareas. Las líneas de texto incluyen una vista previa depurada de hasta 450 caracteres y agregan `[trunc]` si se recortó. `--json` imprime un objeto por línea. Los códigos de salida son 0 si todas terminaron correctamente, 1 si alguna terminó sin éxito, 2 si todavía faltan tareas después de 30 segundos y 3 si vence primero el plazo del monitor. Si termina el proceso propietario, sus tareas pueden aparecer como `lost`.
+
+`poll_codex` recorta las respuestas exitosas a 120 palabras y 900 caracteres antes de agregar avisos de truncamiento. Usa `full=True` para aplicar los límites de 300 palabras y 4000 caracteres. El texto de error de Codex tiene un tope de 4000 caracteres. Las consultas muestran errores de persistencia y metadatos de truncamiento cuando corresponde.
+
+## Concurrencia y modelos de respaldo
+
+Las llamadas HTTP usan el grupo con el prefijo coincidente más largo. Todos los alias `glm-*` comparten seis cupos. `deepseek-v4-flash*`, `qwen-3-8-max*` y `ornith*` tienen seis cupos por grupo y `local-*` tiene dos. Usa `DELEGATE_CONCURRENCY_<BUCKET>` para cambiar un límite, con letras mayúsculas y guiones bajos en lugar de signos. Las cadenas de respaldo configuradas pueden probar otro modelo HTTP ante un error elegible o un grupo saturado. `local-*`, `ornith*`, `codex*` y `gpt-*` quedan fuera de esas cadenas. Usa `DELEGATE_FAILOVER=0` para desactivar el respaldo HTTP.
+
+Codex y dsh tienen límites compartidos globales y por proyecto, con una tarea concurrente por copia de trabajo. Los worktrees vinculados comparten el límite por proyecto. Usa un worktree separado para cada tarea de edición en paralelo. Codex reintenta hasta tres veces las tareas asíncronas limitadas por tasa y puede reducir temporalmente la admisión tras varios incidentes. Antigravity tiene límites propios de cola y concurrencia por servidor.
+
+### Esfuerzo y cuota semanal de Codex
+
+Las dos herramientas de ejecución de Codex requieren un motivo `why` de 1 a 300 caracteres, con al menos un carácter que no sea espacio, si el esfuerzo normalizado difiere de `low`. Los valores admitidos son `low`, `medium`, `high`, `xhigh` y `max`. Si el esfuerzo está vacío, la CLI lo selecciona y también se requiere `why`.
+
+Cuando el uso semanal está disponible en los registros locales de sesión, superar el 65 % genera un aviso. Si supera el 70 %, cualquier esfuerzo distinto de `low` se reduce a `low`. El control de cuota solo rechaza solicitudes si se supera el umbral opcional `DELEGATE_CODEX_QUOTA_REFUSE_PCT`. `allow_over_quota=True` evita la reducción y el rechazo por cuota, y conserva el aviso de uso.
+
+## Búsqueda de agentes en 3 niveles
+
+Las herramientas HTTP buscan la definición del agente en este orden:
+
+1. `<workdir>/.claude/agents/<name>.md`
+2. `<workdir>/.claude/skills/<name>/SKILL.md`
+3. `<agents-dir>/<name>.md`, donde `<agents-dir>` corresponde a `DELEGATE_LOCAL_AGENTS_DIR`
+
+## Enrutamiento automático según el modelo
+
+Para el enrutamiento HTTP, los prefijos `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax-`, `moonshot-`, `kimi-`, `grok-` y `mimo-` seleccionan el formato de chat de OpenAI. Los demás alias usan el formato de mensajes de Anthropic. Bifrost en modo `openai` usa el formato de chat en ambas rutas. De forma predeterminada, las solicitudes elegibles de DeepSeek reenvían el razonamiento entre turnos de herramientas.
+
+## Ejemplo de proxy LiteLLM
+
+Parte del [ejemplo de configuración de LiteLLM](examples/litellm.example.yaml). Define las credenciales del proveedor en el entorno del proxy, inicia el proxy y llama a `local_backend_status` para comprobar que tu alias esté disponible.
+
+## Buenas prácticas
+
+- Limita cada tarea a un directorio específico del proyecto e indica cómo verificar el resultado.
+- Excluye información médica protegida (PHI), información personal identificable (PII) y secretos de las instrucciones, archivos, contexto y etiquetas que uses con backends en la nube. Esta es una regla de uso. Las comprobaciones del directorio y el aislamiento no inspeccionan el contenido en busca de datos sensibles.
+- Codex, Antigravity y dsh rechazan directorios de trabajo que se superponen con el estado de cualquier proveedor, ya sea en su ubicación predeterminada o configurada. Esto incluye los directorios superiores, los subdirectorios y los destinos de enlaces simbólicos. Codex y Antigravity también rechazan la raíz del sistema, el directorio personal y sus subdirectorios protegidos.
+- De forma predeterminada, las herramientas de archivos HTTP limitan las rutas al directorio de trabajo. La herramienta de comandos HTTP usa los permisos de la cuenta que ejecuta el servidor. Desactívala con `DELEGATE_RUN_BASH=0` si solo necesitas herramientas de archivos. Las URL explícitas de proveedores deben usar HTTP(S). En ausencia de una lista de hosts permitidos, la validación bloquea los hosts conocidos de metadatos y las direcciones de enlace local obtenidas al resolver el host.
+- Las dos herramientas de ejecución de Codex aceptan `context_file` dentro del directorio de trabajo. Usa una ruta relativa a un archivo regular, legible y en UTF-8 de hasta 64 KiB, sin enlaces simbólicos en la ruta ni enlaces duros al archivo. Su contenido se agrega a las instrucciones. Codex agrega su instrucción estándar sobre sockets, salvo si especificas `preset="none"` o la tarea ya contiene la palabra `sockets`.
+
+## Documentación adicional
+
+- [Arquitectura](docs/ARCHITECTURE.md)
+- [Ejemplos](docs/EXAMPLES.md)
+- [Solución de problemas](docs/TROUBLESHOOTING.md)
+
+## Cambios recientes
+
+La versión 0.8.0 cambia el modelo predeterminado y las reglas de cuota de Codex, incorpora archivos de contexto y seguimiento por etiquetas, acorta los resultados y amplía las familias de modelos de Antigravity. Consulta el [registro de cambios](CHANGELOG.md#080---2026-11-29).
+
+## Licencia
+
+[MIT](LICENSE)

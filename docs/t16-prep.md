@@ -25,7 +25,7 @@ Real cut-over = drain sessions, edit the file, restart Claude Code sessions.
 - Env in the MCP launch config (NOT edited here): `DELEGATE_GATEWAY_FILE=<that path>` plus, for
   the canary, `DELEGATE_BIFROST_URL`, `DELEGATE_BIFROST_VK_CODE` (the `dsh-code` VK) and
   `DELEGATE_BIFROST_VK_LOCAL`. Never `felix-all`.
-- `reload_argv`: `["/Users/felixgonzalez/dev/claude-delegate-local/scripts/reload-delegate.sh"]`
+- `reload_argv`: `["<path-to>/claude-delegate-local/scripts/reload-delegate.sh"]`
   (absolute, as the judge requires). The script needs `DELEGATE_GATEWAY_FILE` in its environment;
   the judge runs it with the operator's environment, so export it in the shell that launches the judge.
 
