@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-11. Codex `astra` alias now resolves to `gpt-6.3-astra`)
+
+Added `gpt-6.3-astra` to the plan catalog with alias `6.3-astra`; `astra` moves to it and `gpt-6.2-astra` stays as `6.2-astra`. `gpt-6.3-*` requires codex-cli >= 0.177 (0.172.0 did not list it). Tested through the ChatGPT plan with codex-cli 0.177.1, including the three `-c` keys the server passes, after 0.175 restricted `-c` to legacy keys.
+
 - Added the opt-in `DELEGATE_TOOL_PROFILE=async` catalog for CLI job tools and gateway status. Shortened tool documentation in both profiles.
 - Monitor completion previews flag recorded truncation with `[trunc]`. Poll with `full=True` for extra diagnostics. Batch results include telemetry and nudge replies on the same opt-in.
 - HTTP agent commands always rerun and invalidate cached reads, as do file writes. Private protocol metadata stays out of provider requests.
