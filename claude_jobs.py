@@ -33,6 +33,15 @@ _DENIED_WRITES = tuple(
     for pattern in (".codex/**", ".mcp.json", "AGENTS.md", ".claude/**", ".gemini/**")
     for tool in ("Edit", "Write")
 )
+# The worker loads no settings file (--setting-sources ""), so the secret-read denials that normally come
+# from the user's settings are passed on the command line instead (Security MEDIUM, 2026-12-12).
+_DENIED_SECRET_FILES = tuple(
+    f"{tool}({pattern})"
+    for pattern in (".env", ".env.*", "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx",
+                    "**/id_rsa*", "**/id_ed25519*", "**/id_ecdsa*", "**/id_neola*",
+                    "~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.codex/**", "~/.claude.json")
+    for tool in ("Read", "Edit", "Write")
+)
 MAX_OUTPUT = 1024 * 1024
 MAX_RESPONSE = 16000
 _SECRET = re.compile(
@@ -99,7 +108,7 @@ def _build_cmd(binary: str, job: dict) -> list[str]:
            # (e.g. a local router on 127.0.0.1:3456) would replace the claude.ai login, and a project
            # .claude/settings.json in an untrusted workdir could redirect ANTHROPIC_BASE_URL.
            "--setting-sources", ""]
-    denied = list(_DENIED_WRITES)
+    denied = list(_DENIED_WRITES) + list(_DENIED_SECRET_FILES)
     if not nested_allowed():
         cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
         denied.insert(0, "mcp__*")

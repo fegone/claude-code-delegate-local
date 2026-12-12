@@ -132,7 +132,11 @@ workdir could also redirect `ANTHROPIC_BASE_URL`.
 Notes for use:
 - `codex exec` cannot ask for approval. Pass
   `-c 'mcp_servers.delegate-local.default_tools_approval_mode="approve"'` for
-  headless runs; the interactive app prompts per call.
+  headless runs; the interactive app prompts per call. This is safe only with
+  `enabled_tools` limited to the four phase A tools in the same config: without
+  that list every delegate-local tool would be approved, `submit_*` included.
+- With no settings file loaded, the secret-read denials (`.env`, keys, `~/.ssh`)
+  are passed to the worker on the command line.
 - `submit_claude` accepts `timeout_s` up to 180 and `max_turns` up to 3.
 
 ## Pilot and rollback
