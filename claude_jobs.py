@@ -94,7 +94,11 @@ def _build_cmd(binary: str, job: dict) -> list[str]:
            "--permission-mode", "acceptEdits" if write else "plan",
            "--permission-prompts", "none", "--tools", tools, "--allowedTools", tools,
            "--restricted", "--safe-mode", "--disable-slash-commands",
-           "--no-session-persistence", "--add-dir", job["workdir"]]
+           "--no-session-persistence", "--add-dir", job["workdir"],
+           # Load no settings file at all: --safe-mode still reads user settings, whose env/apiKeyHelper
+           # (e.g. a local router on 127.0.0.1:3456) would replace the claude.ai login, and a project
+           # .claude/settings.json in an untrusted workdir could redirect ANTHROPIC_BASE_URL.
+           "--setting-sources", ""]
     denied = list(_DENIED_WRITES)
     if not nested_allowed():
         cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
@@ -292,7 +296,8 @@ class ClaudeJobs:
 
     async def _execute(self, job, binary, prompt, chain, cwd_fd, timer):
         jid = job["id"]
-        env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+        # USER/LOGNAME: the claude.ai login lives in the macOS keychain, which claude -p cannot find without them.
+        env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
         env.update(isolation_environment())
         env = child_env(env, jid, chain_id=chain)
         with tempfile.TemporaryFile(dir=enforce_isolation(self.base)) as stdin:

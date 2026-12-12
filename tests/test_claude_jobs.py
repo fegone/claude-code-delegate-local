@@ -135,6 +135,7 @@ async def test_success_stdin_and_subscription_environment(fake_claude, monkeypat
     assert argv[argv.index("--max-turns") + 1] == "1"
     assert "--strict-mcp-config" in argv
     assert "--no-session-persistence" in argv
+    assert argv[argv.index("--setting-sources") + 1] == ""
     assert not set(secrets).intersection(record["env"])
     assert {"HOME", "PATH", "DELEGATE_CHAIN_ID"} <= set(record["env"])
     assert (record["role"], record["depth"], record["parent"]) == ("worker", "1", job_id)
