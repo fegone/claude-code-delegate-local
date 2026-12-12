@@ -111,6 +111,34 @@ boundary because a process can change or remove the environment markers.
   `claude.ai` login and check Sonnet in `/model`. Once authorized, test a
   minimal request and verify the turn limit and billing.
 
+## Phase A pilot result (2026-12-12, Mac mini)
+
+Run with a separate `CODEX_HOME`, a clean fixture project and Sonnet workers, all read-only.
+
+| Check | Result |
+|---|---|
+| Submit, wait, poll | `done`, the worker's value matched the file |
+| Timeout and cancel | `pending` after a 5 s wait, then `cancelled` |
+| Read outside the project | refused, the canary value appears in no log |
+| Write in read-only mode | refused, `git status` clean |
+
+Fixed during the pilot. The worker now gets `USER` and `LOGNAME`, because
+`claude -p` cannot find the claude.ai login in the macOS keychain without them.
+It also runs with `--setting-sources ""`, because `--safe-mode` still loads user
+settings. On this Mac those settings point Claude Code at a local router on
+127.0.0.1:3456 that was down. A project `.claude/settings.json` in an untrusted
+workdir could also redirect `ANTHROPIC_BASE_URL`.
+
+Notes for use:
+- `codex exec` cannot ask for approval. Pass
+  `-c 'mcp_servers.delegate-local.default_tools_approval_mode="approve"'` for
+  headless runs; the interactive app prompts per call. This is safe only with
+  `enabled_tools` limited to the four phase A tools in the same config: without
+  that list every delegate-local tool would be approved, `submit_*` included.
+- With no settings file loaded, the secret-read denials (`.env`, keys, `~/.ssh`)
+  are passed to the worker on the command line.
+- `submit_claude` accepts `timeout_s` up to 180 and `max_turns` up to 3.
+
 ## Pilot and rollback
 
 Close audit findings D-1 through D-5 before rollout. Verify each phase with
