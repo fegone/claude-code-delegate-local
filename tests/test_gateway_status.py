@@ -7,8 +7,8 @@ import server
 
 
 @pytest.mark.parametrize("model,base,key", [
-    ("local-model", "http://local:4010", "local-secret"),
-    ("cloud-model", "http://code:4010", "code-secret"),
+    ("ornith", "http://local:4010", "local-secret"),
+    ("glm-5-3-flash", "http://code:4010", "code-secret"),
 ])
 def test_bifrost_status_uses_default_model_lane(monkeypatch, model, base, key):
     monkeypatch.setattr(server, "GATEWAY", server.GATEWAY_BIFROST)
@@ -42,7 +42,7 @@ def test_bifrost_status_uses_default_model_lane(monkeypatch, model, base, key):
 
 def test_status_connection_error_redacts_key(monkeypatch):
     monkeypatch.setattr(server, "GATEWAY", server.GATEWAY_BIFROST)
-    monkeypatch.setattr(server, "DEFAULT_MODEL", "local-model")
+    monkeypatch.setattr(server, "DEFAULT_MODEL", "ornith")
     monkeypatch.setattr(server, "BIFROST_LOCAL_URL", "http://local:4010")
     monkeypatch.setattr(server, "BIFROST_VK_LOCAL", "secret-key")
 

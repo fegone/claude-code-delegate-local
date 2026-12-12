@@ -135,8 +135,7 @@ BIFROST_LOCAL_URL = os.getenv("DELEGATE_BIFROST_LOCAL_URL", "").strip()
 BIFROST_API = os.getenv("DELEGATE_BIFROST_API", "litellm")
 if GATEWAY == GATEWAY_BIFROST and BIFROST_API not in ("litellm", "openai"):
     raise ValueError("DELEGATE_BIFROST_API debe ser 'litellm' u 'openai'")
-# Virtual keys por carril (design §4.2): local/ornith → LOCAL; el resto (código en la
-# nube) → CODE. Los aliases openai-* que en realidad son deepseek van al carril de código.
+# Cada carril de Bifrost tiene su propia clave y su catálogo explícito.
 BIFROST_VK_LOCAL = os.getenv("DELEGATE_BIFROST_VK_LOCAL", "").strip()
 BIFROST_VK_CODE = os.getenv("DELEGATE_BIFROST_VK_CODE", "").strip()
 if GATEWAY == GATEWAY_BIFROST and not BIFROST_URL:
@@ -282,8 +281,9 @@ def _reasoning_target_for_turn(msg: dict, requested_model: str | None) -> str | 
 KEEP_TOOL_RESULTS = int(os.getenv("DELEGATE_KEEP_TOOL_RESULTS", "6"))
 NUDGE_TEXT = (
     "You ended your turn without calling a tool. If the task is fully complete AND you "
-    "have verified it (tests run and passing, files actually written), say so plainly and "
-    "stop. If you were about to do something — run tests, write a file, check a result — "
+    "have verified it (tests run and passing, files actually written), provide the complete "
+    "final deliverable in this reply and stop. If you were about to do something — "
+    "run tests, write a file, check a result — "
     "do it now by calling the tool. Do not describe an action instead of taking it."
 )
 
@@ -479,6 +479,10 @@ def _failover_candidates(model: str) -> list[str]:
     if _is_no_failover(model) or not _failover_enabled():
         return []
     chain = FAILOVER_CHAINS.get((model or "").lower(), [])
+    if GATEWAY == GATEWAY_BIFROST:
+        if model not in BIFROST_CODE_ALIASES:
+            return []
+        return [m for m in chain if m in BIFROST_CODE_ALIASES]
     return [m for m in chain if not _is_no_failover(m)]
 
 
@@ -783,8 +787,21 @@ CLOUD_RUN_BASH_TIMEOUT = int(os.getenv("DELEGATE_CLOUD_RUN_BASH_TIMEOUT", "600")
 RUN_BASH_MAX = int(os.getenv("DELEGATE_RUN_BASH_MAX", "1800"))
 
 
+# Coincidencia exacta con el nombre que se transmite. Los prefijos de presupuesto
+# y las cadenas de failover no conceden acceso a ningún carril de Bifrost.
+BIFROST_LOCAL_ALIASES = frozenset({
+    "local-qwen-3-6-35b", "ornith", "ornith-2-3-0-36b", "neola-soap",
+})
+BIFROST_CODE_ALIASES = frozenset({
+    "glm-5-3-flash", "qwen-3-8-max", "qwen-3-8-max-think",
+    "deepseek-v4-flash", "deepseek-v4-flash-max", "minimax-m3",
+})
+
+
 def _is_local_backend(model: str | None) -> bool:
-    """True para los backends locales (oMLX): alias `local-*` y `ornith*`."""
+    """Clasificación para presupuestos y tiempos de espera."""
+    if GATEWAY == GATEWAY_BIFROST:
+        return isinstance(model, str) and model in BIFROST_LOCAL_ALIASES
     m = str(model or "").lower()
     return m.startswith("local-") or m.startswith("ornith")
 
@@ -814,13 +831,19 @@ def _gateway_for(
     - `url`/`key` explícitos por despacho (`delegate_to_provider`) mandan sobre el
       conmutador: quien pide un backend propio lo recibe tal cual.
     - `litellm` (default): LITELLM_URL/LITELLM_KEY, idéntico a antes del T09.
-    - `bifrost`: `local-*`/`ornith*` usan DELEGATE_BIFROST_LOCAL_URL (si está
-      vacío, DELEGATE_BIFROST_URL) + VK_LOCAL; el resto usa BIFROST_URL + VK_CODE.
+    - `bifrost`: solo se aceptan los alias de los dos catálogos explícitos.
     """
     if GATEWAY == GATEWAY_BIFROST and not url:
-        local = _is_local_backend(model)
-        lane = BIFROST_VK_LOCAL if local else BIFROST_VK_CODE
-        base = (BIFROST_LOCAL_URL or BIFROST_URL) if local else BIFROST_URL
+        if not isinstance(model, str):
+            raise ValueError("Alias no autorizado para Bifrost")
+        if model in BIFROST_LOCAL_ALIASES:
+            if not BIFROST_LOCAL_URL:
+                raise ValueError("El carril local exige DELEGATE_BIFROST_LOCAL_URL")
+            base, lane = BIFROST_LOCAL_URL, BIFROST_VK_LOCAL
+        elif model in BIFROST_CODE_ALIASES:
+            base, lane = BIFROST_URL, BIFROST_VK_CODE
+        else:
+            raise ValueError("Alias no autorizado para Bifrost")
         # URLs del entorno del operador: el guard SSRF solo valida provider_url
         # explícitos en delegate_to_provider, nunca estos gateways configurados.
         return _bifrost_endpoint(base), lane if key is None else key
@@ -1072,6 +1095,8 @@ AGENT_TOOLS = [
 
 
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_HTTP_HOME_STORES = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".gemini", ".docker",
+                     ".kube", ".azure", ".password-store", "Library")
 
 
 def _http_absolute(path: str) -> pathlib.Path:
@@ -1113,14 +1138,21 @@ def _http_git_path(path: pathlib.Path) -> bool:
 
 
 class _HTTPFilePolicy:
-    """Shared checkout, job-state and Git boundary for the native tools and Seatbelt."""
+    """Shared checkout, credential, job-state and Git boundary for native tools and Seatbelt."""
 
     def __init__(self, workdir: str, *, extra_state=()):
         self.root = _http_absolute(workdir)
-        self.protected = delegate_state.state_directories((str(_codex_state_base()), *extra_state))
+        real_root = _http_absolute(os.path.realpath(self.root))
+        home = _http_absolute(os.path.realpath(pathlib.Path.home()))
+        stores = set()
+        for name in _HTTP_HOME_STORES:
+            store = home / name
+            stores.update((str(store), os.path.realpath(store)))
+        state = delegate_state.state_directories((str(_codex_state_base()), *extra_state))
+        self.protected = tuple(sorted(stores.union(state)))
         self.private = tuple(map(pathlib.Path, self.protected))
-        if (_http_path_in(pathlib.Path.home().resolve(), self.root) or self.is_private(self.root)
-                or _http_git_path(self.root)):
+        if any(_http_path_in(home, root) or self.is_private(root) or _http_git_path(root)
+               for root in (self.root, real_root)):
             raise ValueError("workdir forbidden")
 
     def is_private(self, path: pathlib.Path) -> bool:
@@ -1792,14 +1824,15 @@ def _openai_to_anthropic_response(openai_resp: dict) -> dict:
             block["_input_truncated"] = True
         content.append(block)
 
-    stop_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+    stop_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens",
+                "content_filter": "content_filter"}
     finish = choice.get("finish_reason", "")
     usage = openai_resp.get("usage", {})
     prompt_toks = usage.get("prompt_tokens", 0)
     cached_toks = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     out = {
         "content": content,
-        "stop_reason": stop_map.get(finish, finish or "unknown"),
+        "stop_reason": stop_map.get(finish, "unknown") if isinstance(finish, str) else "unknown",
         "usage": {
             # input_tokens = entrada FRESCA (sin cache), para que sea consistente con el
             # formato Anthropic donde cache_read viene aparte. OpenAI mete los cacheados
@@ -2330,6 +2363,10 @@ async def _delegate_one_impl(
     workdir_abs = os.path.abspath(workdir)
     if not os.path.isdir(workdir_abs):
         return {"success": False, "error": f"workdir no existe: {workdir_abs}"}
+    try:
+        _HTTPFilePolicy(workdir_abs)
+    except ValueError as error:
+        return {"success": False, "failure_kind": "workdir_forbidden", "error": str(error)}
 
     agent = _load_agent(agent_name, workdir_abs)
     if agent is None:
@@ -2367,11 +2404,9 @@ async def _delegate_one_impl(
     total_cache_read = 0
     total_cache_creation = 0
     final_text = ""
-    # Texto del ULTIMO turno, aparte del acumulado. `final_text` se queda con el ultimo
-    # texto no vacio de CUALQUIER turno, asi que un despacho que anuncia "voy a
-    # verificar", pide una herramienta y termina vacio se cierra con esa frase. Separar
-    # los dos no cambia todavia el veredicto: deja medirlo (`terminal_text` en el log).
+    # Un anuncio anterior puede servir de diagnóstico, pero no acredita la entrega.
     terminal_text = ""
+    turn_error = None
     response_model: str | None = None
     # Cabeceras x-bifrost-* de la última respuesta (design §4.2, punto 4): qué proveedor
     # resolvió el gateway. Vacío con LiteLLM — ahí esas cabeceras no existen.
@@ -2534,7 +2569,9 @@ async def _delegate_one_impl(
             }
 
         content = resp.get("content", [])
-        stop_reason = resp.get("stop_reason", "unknown")
+        stop_reason = resp.get("stop_reason")
+        if stop_reason not in ("tool_use", "end_turn", "max_tokens", "content_filter"):
+            stop_reason = "unknown"
         # Quien contesto DE VERDAD. El proxy puede haber caido en su propia cadena de
         # fallbacks (glm -> glm-think -> deepseek) sin decirselo a nadie, y hasta ahora
         # devolviamos el alias que el llamante PIDIO. Comparar dos modelos midiendo uno
@@ -2563,32 +2600,34 @@ async def _delegate_one_impl(
         total_cache_creation += usage.get("cache_creation_input_tokens", 0)
 
         tool_uses = [b for b in content if b.get("type") == "tool_use"]
-        texts = [b.get("text", "") for b in content if b.get("type") == "text"]
-        text_join = "\n".join(t for t in texts if t.strip())
-        # Lo que trajo ESTE turno, se pise luego o no. Un turno final vacio deja esto
-        # vacio aunque `final_text` conserve la frase de un turno anterior.
-        terminal_text = text_join
-        if text_join:
-            if awaiting_nudge_reply and not tool_uses:
-                # Turno que SOLO contesta al nudge: es un veredicto sobre trabajo ya
-                # entregado, no el entregable. Sobreescribir aqui borraba la respuesta
-                # buena — verificado en produccion el 2026-09-03: `_should_nudge` dispara
-                # en TODO turno que acaba normal y con texto, asi que un despacho
-                # terminado siempre se interroga una vez, el modelo contesta "ya lo
-                # entregue arriba" y ese resumen se convertia en `final_response` con
-                # success=True. Reproducido igual en qwen-3-8-max y glm-coding-plan: no
-                # era de un modelo, degradaba a todos.
-                nudge_reply = text_join
-                if not final_text:
-                    final_text = text_join
-            else:
-                final_text = text_join
+        texts = [b.get("text") for b in content if b.get("type") == "text"]
+        terminal_text = "\n".join(t for t in texts if isinstance(t, str) and t.strip())
+        if terminal_text:
+            final_text = terminal_text
+
+        # JSON válido puede llegar antes del cierre del stream. Exigir un cierre
+        # coherente con los bloques antes de ejecutar siquiera la primera llamada.
+        expected_stop = "tool_use" if tool_uses else "end_turn"
+        # Security 2026-12-11 L2: some OpenAI-compatible servers (oMLX among them) finish a
+        # complete tool-call turn with finish_reason "stop". That turn is whole, so accept it;
+        # truncated turns (max_tokens, content_filter, unknown/missing) are still refused.
+        complete = stop_reason == expected_stop or (tool_uses and stop_reason == "end_turn")
+        if not complete:
+            turn_error = f"incomplete turn: expected {expected_stop}, got {stop_reason}"
+            if tool_uses:
+                turn_error += " (pending tools skipped)"
+            break
+        if not tool_uses and not terminal_text:
+            turn_error = "empty terminal response"
+            break
 
         if awaiting_nudge_reply and tool_uses:
             # Retomo el trabajo: lo que venga despues SI es el entregable.
             awaiting_nudge_reply = False
 
         if not tool_uses:
+            if awaiting_nudge_reply:
+                nudge_reply = terminal_text
             # A tool-less turn is ambiguous: the agent may be finished, or it may have
             # merely ANNOUNCED an action and stopped. Breaking on the first one silently
             # accepts half-done work — verified 2026-08-08, a dispatch ended on "I'll run
@@ -2605,7 +2644,7 @@ async def _delegate_one_impl(
             # calls. Same for an empty answer: there is no half-done claim to interrogate.
             # This is the qwen-3-8-max-think failure mode (reasoning eats the whole budget,
             # returns empty, no error) — it must fail fast and visibly instead of retrying.
-            can_nudge = _should_nudge(stop_reason, text_join)
+            can_nudge = _should_nudge(stop_reason, terminal_text)
             if can_nudge and nudges < MAX_COMPLETION_NUDGES and turn < max_turns:
                 nudges += 1
                 awaiting_nudge_reply = True
@@ -2770,18 +2809,8 @@ async def _delegate_one_impl(
 
     elapsed = time.time() - t0
 
-    # Don't report success on an incomplete run: hit the turn limit still wanting tools,
-    # got cut off at max_tokens mid-answer, or ended with no text and an unknown/truncated
-    # stop_reason (a truncated stream previously slipped through as success=True).
-    hit_turn_limit = turn >= max_turns and bool(tool_uses)
-    incomplete = (
-        hit_turn_limit
-        or stop_reason in ("max_tokens", "content_filter", "unknown")
-        # No text produced across the whole run, regardless of stop_reason: a truncated
-        # stream (unknown), a moderation cutoff (content_filter), or an empty end_turn all
-        # mean the dispatch produced nothing usable → not a success.
-        or not final_text.strip()
-    )
+    hit_turn_limit = stop_reason == "turn_limit_pending_tools"
+    incomplete = hit_turn_limit or turn_error is not None
     # Hallazgo 4 (design §4.2): si contestó OTRO modelo que el alias pedido, la nota sale
     # a la vista en el resultado y en el dispatch log. Un fallback del proxy/gateway nunca
     # más queda escondido.
@@ -2789,7 +2818,8 @@ async def _delegate_one_impl(
 
     return {
         "success": not incomplete,
-        "final_response": final_text,
+        **({"error": turn_error} if turn_error else {}),
+        "final_response": final_text if incomplete else terminal_text,
         "agent_name": agent_name,
         "agent_source": agent_source,
         "model": model,
@@ -2801,9 +2831,7 @@ async def _delegate_one_impl(
         "fallback_note": fallback_note,
         # Quién resolvió el gateway (cabeceras x-bifrost-*), None con LiteLLM.
         "routing_info": routing_info or None,
-        # False = el ultimo turno no trajo texto y `final_response` sale de uno
-        # anterior. Hoy eso aun cuenta como exito; se registra para medir cuanto pasa
-        # antes de cambiar el veredicto.
+        # False = el último turno no trajo texto y la entrega está incompleta.
         "terminal_text": bool(terminal_text.strip()),
         "workdir": workdir_abs,
         "turns": turn,
@@ -2817,9 +2845,7 @@ async def _delegate_one_impl(
         # resumed_after_nudge=True would have been reported as a clean success by the old
         # loop while leaving the task half-done — treat those results with suspicion.
         "nudges": nudges,
-        # Veredicto del turno-nudge cuando solo restato que habia terminado. Va aparte
-        # para que no pise `final_response`; None si no hubo nudge o si el nudge lo hizo
-        # retomar el trabajo.
+        # Texto de cierre tras un nudge que no llevó a otra llamada de herramientas.
         "nudge_reply": nudge_reply,
         "resumed_after_nudge": resumed_after_nudge,
         "elapsed_s": round(elapsed, 1),
@@ -2897,6 +2923,11 @@ async def _dispatch_with_admission(
 ) -> dict:
     """Admit a dispatch within bounded provider waits before starting any model work."""
     eff_model = _dispatch_model(agent_name, model)
+    if GATEWAY == GATEWAY_BIFROST and not url:
+        try:
+            _gateway_for(eff_model)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
     t_queue0 = time.monotonic()
     sem, prov = await _get_provider_semaphore(eff_model)
     try:
@@ -3144,7 +3175,7 @@ async def delegate_batch(
     results = [results_by_idx[i] for i in range(len(tasks))]
     if not full:
         telemetry = {
-            "routing_info", "terminal_text", "turns", "max_turns", "tool_calls",
+            "routing_info", "turns", "max_turns", "tool_calls",
             "malformed_calls", "deduped_calls", "evicted_tool_results", "nudges",
             "nudge_reply", "resumed_after_nudge", "tokens_in", "tokens_out",
             "cache_read_tokens", "cache_creation_tokens", "cache_hit_pct",
@@ -3200,15 +3231,18 @@ async def list_local_agents() -> dict:
 @mcp.tool()
 async def local_backend_status() -> dict:
     """Check the default gateway and list its models."""
-    endpoint, key = _gateway_for(DEFAULT_MODEL)
-    base = _derive_base(endpoint)
-    health_base = base.removesuffix("/litellm") if GATEWAY == GATEWAY_BIFROST else base
     out: dict[str, Any] = {
         "gateway": GATEWAY,
-        "configured_url": endpoint,
         "default_model": DEFAULT_MODEL,
         "agents_dir": str(AGENTS_DIR),
     }
+    try:
+        endpoint, key = _gateway_for(DEFAULT_MODEL)
+    except ValueError as exc:
+        return {**out, "error": str(exc)}
+    out["configured_url"] = endpoint
+    base = _derive_base(endpoint)
+    health_base = base.removesuffix("/litellm") if GATEWAY == GATEWAY_BIFROST else base
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             t0 = time.time()
@@ -3364,7 +3398,8 @@ async def _codex_installed_version() -> tuple | None:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=_child_env(("CODEX_HOME",)),
+            # The CLI may be a script that resolves its interpreter through PATH.
+            env={"LC_ALL": "C", "PATH": os.environ.get("PATH", os.defpath)},
         )
         ((out, _),) = await _gemini_jobs.collect_process_output(
             proc, _drain_shell_output(proc.stdout, 4096), timeout=15,

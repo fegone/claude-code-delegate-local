@@ -91,6 +91,7 @@ def _con_bifrost(monkeypatch, url: str = "http://127.0.0.1:4010/litellm/v1/messa
     """Activa el gateway bifrost con VKs de carril de prueba (sin tocar el entorno)."""
     monkeypatch.setattr(server, "GATEWAY", server.GATEWAY_BIFROST)
     monkeypatch.setattr(server, "BIFROST_URL", url)
+    monkeypatch.setattr(server, "BIFROST_LOCAL_URL", "http://127.0.0.1:4011")
     monkeypatch.setattr(server, "BIFROST_VK_LOCAL", "vk-local")
     monkeypatch.setattr(server, "BIFROST_VK_CODE", "vk-code")
 
@@ -169,10 +170,10 @@ def test_bifrost_elige_url_y_vk_por_carril(monkeypatch):
     # local/ornith → virtual key LOCAL
     for local in ("local-qwen-3-6-35b", "ornith-2-3-0-36b"):
         url, key = server._gateway_for(local)
-        assert url == "http://127.0.0.1:4010/litellm/v1/messages"
+        assert url == "http://127.0.0.1:4011/litellm/v1/messages"
         assert key == "vk-local", f"{local} debe ir al carril local"
-    # todo lo demás (deepseek, glm, qwen cloud…) → virtual key CODE
-    for otro in ("deepseek-v4-flash", "glm-5-3-flash", "qwen3-32b", "mimo-pro", "openai/gpt-oss-120b"):
+    # Solo los alias de código autorizados usan CODE.
+    for otro in ("deepseek-v4-flash", "glm-5-3-flash", "qwen-3-8-max"):
         url, key = server._gateway_for(otro)
         assert url == "http://127.0.0.1:4010/litellm/v1/messages"
         assert key == "vk-code", f"{otro} debe ir al carril de código"
@@ -258,7 +259,7 @@ def test_call_backend_bifrost_rama_anthropic_y_carril_local(monkeypatch):
 
     out = run_coro(server._call_backend([], "sys", model="local-qwen-3-6-35b"))
 
-    assert calls[0]["url"] == "http://127.0.0.1:4010/litellm/v1/messages"
+    assert calls[0]["url"] == "http://127.0.0.1:4011/litellm/v1/messages"
     assert calls[0]["headers"]["Authorization"] == "Bearer vk-local"
     assert out["model"] == "deepseek-flash"
     assert out["_served"]["x-bifrost-routing-info-provider"] == "deepseek"
