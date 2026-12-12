@@ -6,10 +6,10 @@ import sys
 
 import pytest
 
-ASYNC_NAMES = {"local_backend_status"} | {
+ASYNC_NAMES = {"local_backend_status", "wait_jobs"} | {
     f"{action}_{backend}"
     for action in ("submit", "poll", "cancel")
-    for backend in ("codex", "gemini", "dsh")
+    for backend in ("codex", "gemini", "dsh", "claude")
 }
 FULL_NAMES = ASYNC_NAMES | {
     "delegate_to_local_agent", "delegate_batch", "list_local_agents",
@@ -30,8 +30,8 @@ asyncio.run(main())
 
 
 @pytest.mark.parametrize(("profile", "names", "budget"), [
-    (None, FULL_NAMES, 12000),
-    ("async", ASYNC_NAMES, 6000),
+    (None, FULL_NAMES, 14000),
+    ("async", ASYNC_NAMES, 8000),
 ])
 def test_tool_catalog(profile, names, budget):
     env = os.environ.copy()

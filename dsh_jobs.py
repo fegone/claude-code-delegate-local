@@ -28,6 +28,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 
+import delegate_policy
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, read_json, owner_alive, tag_recently_used, valid_tag, watch_fields
 
 MAX_TIMEOUT_S = 7200
@@ -606,6 +607,10 @@ class DshJobs:
         return plan, None
 
     async def submit(self, tasks) -> dict:
+        try:
+            delegate_policy.check_submission()
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
         if (off := disabled()):
             return off
         if not isinstance(tasks, list) or not tasks:
@@ -630,20 +635,28 @@ class DshJobs:
             return {"success": False,
                     "error": "submit rechazado: ningún job se lanzó porque hay tareas inválidas",
                     "jobs": [bad.get(i, {"index": i}) for i in range(len(tasks))]}
+        reserved: list = [None] * len(planned)
         try:
             self.caps()
             self.pump()  # older queued jobs go first
-            reserved: list = [None] * len(planned)
             if not self.queue:
                 for i, p in enumerate(planned):
                     reserved[i] = self.try_locks(*p["ident"])
         except DshLockError as e:
+            for locks in reserved:
+                _release(locks)
             return {"success": False, "error": f"admisión cerrada (fail closed): {redacted_exception(e)}"}
         waiting = len(self.queue) + sum(1 for r in reserved if r is None)
         if waiting > CFG.max_queue:
             for r in reserved:
                 _release(r)
             return {"success": False, "error": f"cola llena ({CFG.max_queue} en espera); reintenta luego"}
+        try:
+            chain_id = delegate_policy.reserve_jobs(len(planned))
+        except ValueError as e:
+            for locks in reserved:
+                _release(locks)
+            return {"success": False, "error": str(e)}
         out = []
         for p, locks in zip(planned, reserved):
             jid = "dsh-" + uuid.uuid4().hex[:12]
@@ -656,7 +669,8 @@ class DshJobs:
             }
             if "tag" in p:
                 self.jobs[jid]["tag"] = p["tag"]
-            self.rt[jid] = {"task": p["task"], "proc": None, "atask": None, "locks": None}
+            self.rt[jid] = {"chain_id": chain_id, "task": p["task"], "proc": None,
+                            "atask": None, "locks": None}
             if locks is not None:
                 self.start(jid, locks)
             else:
@@ -798,7 +812,7 @@ class DshJobs:
                          error="workdir changed or became protected before launch")
                 return
             j["started_at"] = time.time()  # timeout counts from the real launch
-            env = child_env()
+            env = delegate_policy.child_env(child_env(), jid, chain_id=rt.get("chain_id"))
             lock_fds = tuple(fh.fileno() for fh in rt["locks"] or [])
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,

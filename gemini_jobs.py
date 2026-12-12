@@ -33,6 +33,7 @@ import time
 import uuid
 from collections import deque
 
+import delegate_policy
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, state_directories, METADATA_FIELDS, TERMINAL, metadata, persist_failed, remote_jobs, read_json, tag_recently_used, valid_tag, watch_fields, sanitize_snapshot
 from process_group import start_managed_process
 
@@ -208,6 +209,10 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
             L.append(f'(allow file-read* (subpath "{_sb_path(path)}"))')
     for private_root in private_roots:
         L.append(f'(deny file-read* (subpath "{_sb_path(private_root)}"))')
+    if not shell and not delegate_policy.nested_allowed():
+        # A checkout can provide MCP settings independently of the private HOME.
+        for name in (".gemini", ".mcp.json"):
+            L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(wd, name))}"))')
     if shell:
         for temp in tmp_dirs:
             L.append(f'(allow file-read* (subpath "{_sb_path(temp)}"))')
@@ -384,7 +389,11 @@ def make_agy_home(real_home: str | None = None) -> str:
         for f in SEED_FILES:
             fa = os.path.join(src, f)
             if os.path.isfile(fa) and not os.path.islink(fa):
-                shutil.copyfile(fa, os.path.join(dst, f))
+                if f == "settings.json" and not delegate_policy.nested_allowed():
+                    # The host settings may register delegate as an MCP server.
+                    pathlib.Path(dst, f).write_text("{}", encoding="utf-8")
+                else:
+                    shutil.copyfile(fa, os.path.join(dst, f))
         for d in SEED_DIRS:
             if os.path.isdir(os.path.join(src, d)) and not os.path.islink(os.path.join(src, d)):
                 copy_tree(os.path.join(src, d), os.path.join(dst, d))
@@ -800,10 +809,14 @@ async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) 
         with tempfile.TemporaryFile(dir=norm["agy_home"]) as prompt:
             prompt.write(json.dumps({"event": "user", "message": {"content": task}}).encode("utf-8") + b"\n")
             prompt.seek(0)
+            env = {**child_env(), "HOME": norm["agy_home"],
+                   "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()}
+            if "_jid" in norm:
+                env = delegate_policy.child_env(env, norm["_jid"], chain_id=norm["_chain_id"])
             proc = await start_managed_process(
                 *cmd, cwd=norm["workdir"], stdin=prompt,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env={**child_env(), "HOME": norm["agy_home"], "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()},
+                env=env,
             )
     except FileNotFoundError:
         return {"success": False, "error": f"agy binary no encontrado ('{binary}')."}
@@ -1026,6 +1039,10 @@ class GeminiJobs:
 
     # ── submit ──
     async def submit(self, tasks: list[dict]) -> dict:
+        try:
+            delegate_policy.check_submission()
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
         if not isinstance(tasks, list) or not tasks:
             return {"success": False, "error": "tasks debe ser una lista no vacía"}
         planned, errors = [], []
@@ -1056,6 +1073,10 @@ class GeminiJobs:
             return {"success": False, "error": f"cola llena (máx {self._max_queue()} en espera)"}
         if not self.ensure_loaded():
             return {"success": False, "error": "gemini_owner_lock_unavailable"}
+        try:
+            chain_id = delegate_policy.reserve_jobs(len(planned))
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
         out = []
         for i, task, norm in planned:
             jid = f"gm-{uuid.uuid4().hex[:10]}"
@@ -1068,8 +1089,9 @@ class GeminiJobs:
             }
             if "tag" in norm:
                 self.jobs[jid]["tag"] = norm["tag"]
-            self.rt[jid] = {"task": task, "allow_danger": norm.get("allow_danger", False),
-                            "proc": None, "atask": None, "done": asyncio.Event(), "result": None}
+            self.rt[jid] = {"chain_id": chain_id, "task": task,
+                            "allow_danger": norm.get("allow_danger", False), "proc": None,
+                            "atask": None, "done": asyncio.Event(), "result": None}
             self.queue.append(jid)
             out.append({"index": i, "id": jid, "status": "queued"})
         self._pump()
@@ -1116,7 +1138,8 @@ class GeminiJobs:
 
     async def _run(self, jid: str) -> None:
         j, rt = self.jobs[jid], self.rt[jid]
-        norm = {"allow_danger": rt.get("allow_danger", False), "workdir": j["workdir"], "effort": j["effort"], "model": j["model"],
+        norm = {"_jid": jid, "_chain_id": rt.get("chain_id"), "allow_danger": rt.get("allow_danger", False),
+                "workdir": j["workdir"], "effort": j["effort"], "model": j["model"],
                 "family": j.get("family", DEFAULT_FAMILY),
                 "timeout_s": j["timeout_s"]}
 

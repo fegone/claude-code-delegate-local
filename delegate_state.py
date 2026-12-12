@@ -111,7 +111,9 @@ def state_directories(extra=(), home=None) -> tuple[str, ...]:
     """Protect defaults AND overrides, including symlink targets, across providers."""
     home = home or os.path.expanduser('~')
     paths = list(extra)
-    for backend in ('CODEX', 'DSH', 'GEMINI'):
+    paths.append(os.path.join(home, '.delegate-chains'))
+    paths.append(os.getenv('DELEGATE_CHAIN_STATE_DIR'))
+    for backend in ('CODEX', 'DSH', 'GEMINI', 'CLAUDE'):
         paths.append(os.path.join(home, '.' + backend.lower() + '-jobs'))
         if override := os.getenv(f'DELEGATE_{backend}_STATE_DIR'):
             paths.append(override)
@@ -262,7 +264,7 @@ def remote_jobs(base: Path, ids=None, exclude_sid=None, since=None) -> dict:
 def tag_recently_used(tag, lookback_s=TAG_LOOKBACK_S, home=None) -> bool:
     """Check persisted submissions in the same provider directories as delegate-wait."""
     since = time.time() - tag_lookback_seconds(lookback_s)
-    bases = [provider_state_dir(backend, home) for backend in ('CODEX', 'GEMINI', 'DSH')]
+    bases = [provider_state_dir(backend, home) for backend in ('CODEX', 'GEMINI', 'DSH', 'CLAUDE')]
     return any(
         job.get('tag') == tag and job.get('submitted_at', -math.inf) >= since
         for base in bases
