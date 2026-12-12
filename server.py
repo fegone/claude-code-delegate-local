@@ -1149,14 +1149,26 @@ _HTTP_SECRET_NAME = re.compile(
     r"|credentials(?:[._-].*)?\.json|.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars)"
     r"|id_(?:rsa|ed25519|ecdsa|dsa|neola).*)$")
 # The same names for the confined shell's Seatbelt profile (POSIX ERE on the full path).
-HTTP_SECRET_SB_REGEXES = (
-    r"/\.[Ee][Nn][Vv](\.[^/]*)?$",
-    r"\.[Ee][Nn][Vv]$",
+def _sb_any_case(pattern: str) -> str:
+    """Seatbelt regexes have no case flag: spell each ASCII letter as [Xx] (the volume is case-insensitive)."""
+    out, in_class = [], False
+    for ch in pattern:
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        out.append(f"[{ch.upper()}{ch.lower()}]" if ch.isascii() and ch.isalpha() and not in_class else ch)
+    return "".join(out)
+
+
+HTTP_SECRET_SB_REGEXES = tuple(_sb_any_case(p) for p in (
+    r"/\.env(\.[^/]*)?$",
+    r"\.env$",
     r"/\.(envrc|netrc|npmrc|pypirc|pgpass|git-credentials)$",
     r"/credentials([._-][^/]*)?\.json$",
-    r"\.([Pp][Ee][Mm]|[Kk][Ee][Yy]|[Pp]12|[Pp][Ff][Xx]|jks|keystore|tfvars)$",
+    r"\.(pem|key|p12|pfx|jks|keystore|tfvars)$",
     r"/id_(rsa|ed25519|ecdsa|dsa|neola)[^/]*$",
-)
+))
 
 
 def _http_secret_name(relative: pathlib.Path) -> bool:
