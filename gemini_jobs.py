@@ -129,7 +129,8 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
                   system_read: tuple[str, ...] | None = None, git_dirs: tuple[str, ...] = (),
                   agy_home: str | None = None, *, shell: bool = False, read_only: bool = False,
                   protected: tuple[str, ...] = (), agy_binary: str | None = None,
-                  protected_roots: tuple[str, ...] | None = None) -> str:
+                  protected_roots: tuple[str, ...] | None = None,
+                  secret_regexes: tuple[str, ...] = ()) -> str:
     """Seatbelt profile. Last matching rule wins, so each allow follows the deny it carves out.
     Reads: deny-by-default for the whole filesystem; only SYSTEM_READ_PATHS, the workdir, ~/.gemini and Keychains.
     Writes: allow-list only (workdir, temp dirs, agy state paths, a few /dev nodes).
@@ -235,6 +236,13 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
         if name == "Library":
             continue
         L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(home, name))}"))')
+    if secret_regexes:
+        # Secret file names (.env, keys): last rule wins, so these go at the very end, after every allow
+        # (workdir, git dirs, temp). Hard links and clones are denied too: Seatbelt matches the path used to
+        # open a file, so `ln .env x; cat x` would read it under another name (Security HIGH, 2026-12-12).
+        for pattern in secret_regexes:
+            L.append(f'(deny file-read* file-write* (regex #"{pattern}"))')
+        L += ["(deny file-link)", "(deny file-clone)"]
     return "\n".join(L) + "\n"
 
 

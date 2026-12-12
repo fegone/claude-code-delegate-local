@@ -1142,6 +1142,39 @@ def _http_git_path(path: pathlib.Path) -> bool:
     return any(_http_path_key(part) == ".git" for part in path.parts)
 
 
+# Secret file names the HTTP agent may not read or write (their content would return to the host model):
+# .env and .env.*, private keys and certificates, SSH identities. Matched on the last path part, any case.
+_HTTP_SECRET_NAME = re.compile(
+    r"(?i)^(?:\.env(?:\..*)?|.*\.env|\.envrc|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials"
+    r"|credentials(?:[._-].*)?\.json|.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars)"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa|neola).*)$")
+# The same names for the confined shell's Seatbelt profile (POSIX ERE on the full path).
+def _sb_any_case(pattern: str) -> str:
+    """Seatbelt regexes have no case flag: spell each ASCII letter as [Xx] (the volume is case-insensitive)."""
+    out, in_class = [], False
+    for ch in pattern:
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        out.append(f"[{ch.upper()}{ch.lower()}]" if ch.isascii() and ch.isalpha() and not in_class else ch)
+    return "".join(out)
+
+
+HTTP_SECRET_SB_REGEXES = tuple(_sb_any_case(p) for p in (
+    r"/\.env(\.[^/]*)?$",
+    r"\.env$",
+    r"/\.(envrc|netrc|npmrc|pypirc|pgpass|git-credentials)$",
+    r"/credentials([._-][^/]*)?\.json$",
+    r"\.(pem|key|p12|pfx|jks|keystore|tfvars)$",
+    r"/id_(rsa|ed25519|ecdsa|dsa|neola)[^/]*$",
+))
+
+
+def _http_secret_name(relative: pathlib.Path) -> bool:
+    return bool(relative.parts) and bool(_HTTP_SECRET_NAME.match(relative.name))
+
+
 class _HTTPFilePolicy:
     """Shared checkout, credential, job-state and Git boundary for native tools and Seatbelt."""
 
@@ -1199,6 +1232,8 @@ class _HTTPFilePolicy:
         relative = candidate.relative_to(self.root)
         if self.is_private(candidate):
             raise ValueError("protected path")
+        if _http_secret_name(relative):
+            raise ValueError("protected secret file")
         if _http_git_path(relative) and (
             write or relative.parts[0] != ".git" or _http_git_path(pathlib.Path(*relative.parts[1:]))
             or "git-crypt" in map(_http_path_key, relative.parts[1:])
@@ -1505,6 +1540,7 @@ async def _run_confined_shell(workdir, command, temp, timeout, default_timeout, 
         profile = _gemini_jobs.build_profile(
             str(policy.root), tmp_dirs=(temp,), git_dirs=git_dirs, shell=True,
             read_only=read_only, protected_roots=policy.protected,
+            secret_regexes=HTTP_SECRET_SB_REGEXES,
         )
         script = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=temp))
         script.write(command)
