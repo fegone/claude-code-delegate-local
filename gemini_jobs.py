@@ -210,9 +210,6 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
             L.append(f'(allow file-read* (subpath "{_sb_path(path)}"))')
     for private_root in private_roots:
         L.append(f'(deny file-read* (subpath "{_sb_path(private_root)}"))')
-    for pattern in secret_regexes:
-        # Secret file names (.env, keys): last rule wins, so this follows every read/write allow above.
-        L.append(f'(deny file-read* file-write* (regex #"{pattern}"))')
     if not shell and not delegate_policy.nested_allowed():
         # A checkout can provide MCP settings independently of the private HOME.
         for name in (".gemini", ".mcp.json"):
@@ -239,6 +236,13 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
         if name == "Library":
             continue
         L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(home, name))}"))')
+    if secret_regexes:
+        # Secret file names (.env, keys): last rule wins, so these go at the very end, after every allow
+        # (workdir, git dirs, temp). Hard links and clones are denied too: Seatbelt matches the path used to
+        # open a file, so `ln .env x; cat x` would read it under another name (Security HIGH, 2026-12-12).
+        for pattern in secret_regexes:
+            L.append(f'(deny file-read* file-write* (regex #"{pattern}"))')
+        L += ["(deny file-link)", "(deny file-clone)"]
     return "\n".join(L) + "\n"
 
 

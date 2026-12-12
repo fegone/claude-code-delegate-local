@@ -155,9 +155,11 @@ and `DELEGATE_CONCURRENCY_LOCAL`. Leave `DELEGATE_BIFROST_VK_CODE` out: no exter
 | Read, `cat` or write `.env` inside the project | refused (`read_file`/`write_file` and the shell's Seatbelt profile) |
 
 Fixed during the pilot: the HTTP agent read `.env` inside its workdir and returned it to Codex. Secret file
-names (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and other SSH identities) are now refused by
-`read_file`/`write_file` and denied in the confined shell's profile. The Gemini profile is unchanged; check
-it before phase D.
+names (`.env*`, `*.env`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials`,
+`credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.tfvars`, SSH identities)
+are now refused by `read_file`/`write_file` and denied at the end of the confined shell's profile, which
+also denies hard links and clones (`ln .env x` would otherwise read it under another name). A list of names
+is never complete: keep secrets out of the workdir. The Gemini profile is unchanged; check it before phase D.
 
 ## Pilot and rollback
 

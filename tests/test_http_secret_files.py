@@ -6,8 +6,10 @@ import gemini_jobs
 import server
 
 SECRET_NAMES = (".env", ".env.local", "config/.ENV", "certs/server.pem", "tls.key", "store.p12", "a.pfx",
-                "id_rsa", "keys/id_ed25519.pub", "id_neola_vps")
-PLAIN_NAMES = ("src/settings.py", "env.py", "docs/keys.md", "README.environment", "monkey.txt")
+                "id_rsa", "keys/id_ed25519.pub", "id_neola_vps", "phi.env", "config/edgar.env", ".envrc", ".netrc",
+                ".pgpass", ".git-credentials", "credentials.json", "app.tfvars", "release.jks")
+PLAIN_NAMES = ("src/settings.py", "env.py", "docs/keys.md", "README.environment", "monkey.txt", "environment.py",
+               "docs/credentials.md")
 
 
 @pytest.mark.parametrize("name", SECRET_NAMES)
@@ -35,11 +37,12 @@ async def test_plain_names_still_readable(tmp_path, name):
 def test_shell_profile_denies_secret_names_after_the_workdir_allow(tmp_path):
     profile = gemini_jobs.build_profile(str(tmp_path), tmp_dirs=(str(tmp_path / "t"),), shell=True,
                                         secret_regexes=server.HTTP_SECRET_SB_REGEXES)
-    allow = profile.index("(allow file-read*")
+    last_allow = profile.rindex("(allow ")
     for pattern in server.HTTP_SECRET_SB_REGEXES:
         rule = f'(deny file-read* file-write* (regex #"{pattern}"))'
         assert rule in profile
-        assert profile.rindex(rule) > allow
+        assert profile.rindex(rule) > last_allow
+    assert profile.rstrip().endswith("(deny file-link)\n(deny file-clone)")
 
 
 def test_profile_without_secret_regexes_is_unchanged(tmp_path):

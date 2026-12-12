@@ -1145,11 +1145,16 @@ def _http_git_path(path: pathlib.Path) -> bool:
 # Secret file names the HTTP agent may not read or write (their content would return to the host model):
 # .env and .env.*, private keys and certificates, SSH identities. Matched on the last path part, any case.
 _HTTP_SECRET_NAME = re.compile(
-    r"(?i)^(?:\.env(?:\..*)?|.*\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa|neola).*)$")
+    r"(?i)^(?:\.env(?:\..*)?|.*\.env|\.envrc|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials"
+    r"|credentials(?:[._-].*)?\.json|.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars)"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa|neola).*)$")
 # The same names for the confined shell's Seatbelt profile (POSIX ERE on the full path).
 HTTP_SECRET_SB_REGEXES = (
     r"/\.[Ee][Nn][Vv](\.[^/]*)?$",
-    r"\.([Pp][Ee][Mm]|[Kk][Ee][Yy]|[Pp]12|[Pp][Ff][Xx])$",
+    r"\.[Ee][Nn][Vv]$",
+    r"/\.(envrc|netrc|npmrc|pypirc|pgpass|git-credentials)$",
+    r"/credentials([._-][^/]*)?\.json$",
+    r"\.([Pp][Ee][Mm]|[Kk][Ee][Yy]|[Pp]12|[Pp][Ff][Xx]|jks|keystore|tfvars)$",
     r"/id_(rsa|ed25519|ecdsa|dsa|neola)[^/]*$",
 )
 
