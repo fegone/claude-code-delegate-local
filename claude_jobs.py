@@ -28,6 +28,11 @@ CLAUDE_MODELS = {
     "fable": "claude-fable-5-2",
 }
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_DENIED_WRITES = tuple(
+    f"{tool}(**/{pattern})"
+    for pattern in (".codex/**", ".mcp.json", "AGENTS.md", ".claude/**", ".gemini/**")
+    for tool in ("Edit", "Write")
+)
 MAX_OUTPUT = 1024 * 1024
 MAX_RESPONSE = 16000
 _SECRET = re.compile(
@@ -53,7 +58,6 @@ def validate(task: dict) -> dict:
         raise ValueError("task must contain 1–100000 characters")
     if not isinstance(task.get("workdir"), str) or not task["workdir"].strip():
         raise ValueError("workdir is required")
-    workdir = validate_claude_workdir(task["workdir"])
     model = task.get("model", "sonnet")
     if not isinstance(model, str):
         raise ValueError("invalid model")
@@ -68,6 +72,7 @@ def validate(task: dict) -> dict:
     sandbox = task.get("sandbox", "read-only")
     if sandbox not in ("read-only", "workspace-write"):
         raise ValueError("invalid sandbox")
+    workdir = validate_claude_workdir(task["workdir"], write=sandbox != "read-only")
     fields = dict(workdir=workdir, model=model, effort=effort, sandbox=sandbox)
     for key, limit in (("timeout_s", _limit("TIMEOUT_S", 180)), ("max_turns", _limit("TURNS", 3))):
         value = task.get(key, limit)
@@ -90,9 +95,11 @@ def _build_cmd(binary: str, job: dict) -> list[str]:
            "--permission-prompts", "none", "--tools", tools, "--allowedTools", tools,
            "--restricted", "--safe-mode", "--disable-slash-commands",
            "--no-session-persistence", "--add-dir", job["workdir"]]
+    denied = list(_DENIED_WRITES)
     if not nested_allowed():
-        cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                    "--disallowedTools", "mcp__*"])
+        cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
+        denied.insert(0, "mcp__*")
+    cmd.extend(["--disallowedTools", *denied])
     return cmd
 
 
@@ -271,7 +278,9 @@ class ClaudeJobs:
                         except BlockingIOError:
                             pass
                         else:
-                            workdir = validate_claude_workdir(job["workdir"])
+                            workdir = validate_claude_workdir(
+                                job["workdir"], write=job["sandbox"] != "read-only"
+                            )
                             if workdir != job["workdir"] or not os.path.samefile(cwd_fd, workdir):
                                 raise ValueError("workdir changed")
                             yield cwd_fd
@@ -404,7 +413,8 @@ async def submit_claude(tasks: list[dict]) -> dict:
 
     Each object requires task and absolute workdir. Optional fields are model (sonnet
     by default, opus, haiku or fable), effort, timeout_s, max_turns, tag and sandbox
-    (read-only by default, workspace-write for edits). CLI permissions are not an OS jail.
+    (read-only by default, workspace-write for edits). Writes require DELEGATE_ALLOWED_ROOT.
+    When set, it limits all workdirs. CLI permissions are not an OS jail.
     """
     return await JOBS.submit(tasks)
 

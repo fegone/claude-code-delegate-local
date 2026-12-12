@@ -4,6 +4,7 @@ import fcntl
 import json
 import re
 import sys
+from itertools import takewhile
 from pathlib import Path
 
 import pytest
@@ -158,6 +159,65 @@ async def test_model_aliases_and_explicit_workspace_write(fake_claude, alias, mo
     assert argv[argv.index("--allowedTools") + 1] == "Read,Edit,Write"
 
 
+@pytest.mark.parametrize("nested", ["0", "1"])
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write"])
+async def test_claude_denies_edits_to_delegation_config(fake_claude, monkeypatch, nested, sandbox):
+    project, bin_dir = fake_claude
+    monkeypatch.setenv("DELEGATE_ALLOW_NESTED", nested)
+    job_id = await _submit(project, "synthetic permission check", sandbox=sandbox)
+    assert (await _finished(job_id))["status"] == "done"
+
+    argv = json.loads((bin_dir / "invocations.jsonl").read_text())["argv"]
+    start = argv.index("--disallowedTools") + 1
+    rules = set(takewhile(lambda arg: not arg.startswith("--"), argv[start:]))
+    assert ("mcp__*" in rules) == (nested == "0")
+    for tool in ("Edit", "Write"):
+        for path in (".codex/**", ".mcp.json", "AGENTS.md", ".claude/**", ".gemini/**"):
+            assert {f"{tool}(./{path})", f"{tool}(**/{path})"} & rules, (tool, path)
+
+
+@pytest.mark.parametrize("allowed_root", [None, ""], ids=["unset", "empty"])
+async def test_workspace_write_requires_an_allowed_root(fake_claude, monkeypatch, allowed_root):
+    project, bin_dir = fake_claude
+    if allowed_root is None:
+        monkeypatch.delenv("DELEGATE_ALLOWED_ROOT")
+    else:
+        monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", allowed_root)
+
+    result = await claude_jobs.submit_claude([
+        {"task": "synthetic write task", "workdir": str(project), "sandbox": "workspace-write"},
+    ])
+    assert result["success"] is False
+    assert "DELEGATE_ALLOWED_ROOT" in result["error"]
+    assert not claude_jobs.JOBS.jobs
+    assert not (bin_dir / "invocations.jsonl").exists()
+
+
+async def test_read_only_allows_an_unset_root(fake_claude, monkeypatch):
+    project, _ = fake_claude
+    monkeypatch.delenv("DELEGATE_ALLOWED_ROOT")
+    job_id = await _submit(project, "synthetic read task", sandbox="read-only")
+    assert (await _finished(job_id))["status"] == "done"
+
+
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write"])
+async def test_configured_root_rejects_sibling_and_symlink_escape(fake_claude, sandbox):
+    project, bin_dir = fake_claude
+    sibling = project.with_name(f"{project.name}-other")
+    sibling.mkdir()
+    symlink = project / "outside-project"
+    symlink.symlink_to(sibling, target_is_directory=True)
+
+    for workdir in (sibling, symlink):
+        result = await claude_jobs.submit_claude([
+            {"task": "synthetic task", "workdir": str(workdir), "sandbox": sandbox},
+        ])
+        assert result["success"] is False
+        assert "DELEGATE_ALLOWED_ROOT" in result["error"]
+    assert not claude_jobs.JOBS.jobs
+    assert not (bin_dir / "invocations.jsonl").exists()
+
+
 @pytest.mark.parametrize(("prompt", "status", "failure_kind"), [
     ("partial exit", "failed", "infra"),
     ("bad json", "failed", "invalid_output"),
@@ -214,10 +274,12 @@ async def test_claude_and_http_spend_the_same_chain_budget(fake_claude, monkeypa
     assert len((bin_dir / "invocations.jsonl").read_text().splitlines()) == 1
 
 
-async def test_sensitive_workdir_rejected_before_launch(fake_claude, monkeypatch):
+async def test_sensitive_workdir_rejected_before_launch(fake_claude, monkeypatch, tmp_path):
     project, bin_dir = fake_claude
-    sensitive = Path.home() / ".codex"
-    sensitive.mkdir(exist_ok=True)
+    home = tmp_path / "home"
+    sensitive = home / ".codex"
+    sensitive.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", str(sensitive))
     result = await claude_jobs.submit_claude([{"task": "invalid", "workdir": str(sensitive)}])
     assert result["success"] is False

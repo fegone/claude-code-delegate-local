@@ -32,7 +32,7 @@ args = ["run", "--directory", "<repo>", "python", "server.py"]
 env_vars = [
   "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
   "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
-  "DELEGATE_ALLOW_NESTED", "DELEGATE_CHAIN_BUDGET",
+  "DELEGATE_ALLOWED_ROOT", "DELEGATE_CHAIN_BUDGET",
 ]
 startup_timeout_sec = 60
 tool_timeout_sec = 3600
@@ -43,10 +43,22 @@ enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude"]
 Use a private state directory for the pilot. Start from a clean shell with
 nesting disabled and no API keys or provider overrides.
 
+Set `DELEGATE_ALLOWED_ROOT` to the absolute path of the clean project before
+starting Codex. Without it, `submit_claude` accepts only read-only tasks.
+With it, every task, including read-only tasks, must use that directory or a
+descendant. The server resolves symlinks on both paths and checks again before
+launch. A symlink pointing outside the root is rejected.
+
+This check limits the worker's starting directory. The MCP server runs outside
+the Codex sandbox. Use OS isolation to confine file access. The Claude CLI also
+receives rules denying Edit and Write on `.codex/**`, `.claude/**`, `.gemini/**`,
+`.mcp.json` and `AGENTS.md`.
+
 ```sh
+export DELEGATE_ALLOWED_ROOT=/absolute/path/to/clean-project
 codex --version
 codex --profile codex-host mcp get delegate-local --json
-codex --profile codex-host -C /absolute/path/to/clean-project
+codex --profile codex-host -C "$DELEGATE_ALLOWED_ROOT"
 ```
 
 Check the effective sandbox and approvals in `/status` and the four tools in
@@ -77,6 +89,12 @@ depth. The default `DELEGATE_MAX_DEPTH=1` allows direct workers only.
 Leave `DELEGATE_ALLOW_NESTED` unset for the pilot. Any later nesting requires
 explicit opt-in, sufficient depth and remaining `DELEGATE_CHAIN_BUDGET`.
 Never reset the chain budget in a child or load the host profile there.
+
+At depth zero, when `DELEGATE_CHAIN_ID` is absent, the MCP server generates
+one chain ID per process. Submissions in that host session share the same
+budget (64 jobs by default). Restarting the server creates a new default chain.
+The depth and budget checks stop model recursion. They are not a security
+boundary because a process can change or remove the environment markers.
 
 ## Unconfirmed checks
 

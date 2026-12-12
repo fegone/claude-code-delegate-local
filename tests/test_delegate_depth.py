@@ -104,6 +104,17 @@ else:
     return json.loads(result.stdout)
 
 
+def test_implicit_chain_shares_budget_across_server_calls(host_chain, monkeypatch):
+    monkeypatch.delenv("DELEGATE_CHAIN_ID")
+    chain = delegate_policy.reserve_jobs(2)
+    assert delegate_policy.child_env({})["DELEGATE_CHAIN_ID"] == chain
+    with delegate_policy.chain_scope(host_chain):
+        assert delegate_policy.current_chain_id() == host_chain
+    assert delegate_policy.reserve_jobs(1) == chain
+    with pytest.raises(ValueError, match="(?i)budget"):
+        delegate_policy.reserve_jobs(1)
+
+
 def test_chain_budget_is_atomic_and_persists_across_servers(host_chain, monkeypatch):
     env = {key: os.environ[key] for key in (
         "HOME", "DELEGATE_TEST_ISOLATION", "DELEGATE_TEST_ISOLATION_ROOT",

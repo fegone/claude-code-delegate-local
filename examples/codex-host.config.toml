@@ -8,7 +8,7 @@ args = ["run", "--directory", "<repo>", "python", "server.py"]
 env_vars = [
   "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
   "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
-  "DELEGATE_ALLOW_NESTED", "DELEGATE_CHAIN_BUDGET",
+  "DELEGATE_ALLOWED_ROOT", "DELEGATE_CHAIN_BUDGET",
 ]
 startup_timeout_sec = 60
 tool_timeout_sec = 3600

@@ -14,6 +14,7 @@ from pathlib import Path
 from delegate_state import IsolationViolation, enforce_isolation, workdir_forbidden
 
 _CHAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SERVER_CHAIN_ID = uuid.uuid4().hex
 _chain = ContextVar("delegate_chain_id", default=None)
 _CREDENTIAL_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", "Library")
 
@@ -50,7 +51,9 @@ def check_submission() -> None:
 def current_chain_id() -> str:
     value = _chain.get() or os.getenv("DELEGATE_CHAIN_ID")
     if value is None:
-        return uuid.uuid4().hex
+        if _nonnegative_int("DELEGATE_DEPTH", 0):
+            raise ValueError("delegate chain id is required at worker depth")
+        return _SERVER_CHAIN_ID
     if not _CHAIN_ID.fullmatch(value):
         raise ValueError("invalid DELEGATE_CHAIN_ID")
     return value
@@ -140,7 +143,7 @@ def child_env(env: dict[str, str], job_id: str | None = None, *, chain_id: str |
     return env | markers
 
 
-def validate_claude_workdir(workdir: str) -> str:
+def validate_claude_workdir(workdir: str, *, write: bool = False) -> str:
     if not isinstance(workdir, str) or "\0" in workdir or not os.path.isabs(workdir):
         raise ValueError("Claude workdir must be an absolute directory")
     home = Path.home().resolve()
@@ -151,8 +154,11 @@ def validate_claude_workdir(workdir: str) -> str:
                 or any(path.is_relative_to(root.resolve()) or path.is_relative_to(root) for root in protected)
                 or workdir_forbidden(path)):
             raise ValueError("Claude workdir is forbidden")
-        if roots := os.getenv("DELEGATE_ALLOWED_ROOT"):
-            allowed = Path(roots)
+        root = os.getenv("DELEGATE_ALLOWED_ROOT")
+        if write and not root:
+            raise ValueError("Claude writes require DELEGATE_ALLOWED_ROOT")
+        if root is not None:
+            allowed = Path(root)
             if not allowed.is_absolute() or not path.is_relative_to(allowed.resolve(strict=True)):
                 raise ValueError("Claude workdir is outside DELEGATE_ALLOWED_ROOT")
     except (OSError, RuntimeError) as exc:
