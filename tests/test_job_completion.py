@@ -11,6 +11,7 @@ import pytest
 import server
 import dsh_jobs as d
 import gemini_jobs as g
+from delegate_state import WATCH_TIMEOUT_S
 from test_codex_jobs import fake, T, _wait
 from test_dsh_jobs import env, workdir, wait_status
 
@@ -45,7 +46,7 @@ async def test_gemini_roundtrip_cross_server_lost_restart(gm):
         try:
             restarted.ensure_loaded()
             recovered = (await restarted.poll(['gm-one']))['jobs'][0]
-            assert recovered['status'] == 'killed_on_restart'
+            assert recovered['status'] == 'lost'
             assert recovered['truncated'] is True
             assert recovered['final_response_length'] == 2500
         finally:
@@ -87,7 +88,7 @@ async def test_persist_error_and_truncation(backend, gm, fake, env, monkeypatch,
 async def test_codex_watch_empty_and_short(fake):
     result = await server.submit_codex([T(fake[0], task='sleep=0;say=')])
     jid = result['jobs'][0]['id']
-    assert result['watch'] == 'delegate-wait ' + jid
+    assert result['watch'] == f'delegate-wait --timeout {WATCH_TIMEOUT_S} {jid}'
     assert 'watch_hint' not in result  # the tool description already tells Mario to start Monitor
     finished = (await _wait([jid], lambda jobs: jobs[0]['status'] == 'failed'))[0]
     assert finished['error'] == 'codex_missing_final_message'
@@ -117,7 +118,7 @@ async def test_dsh_watch_nonzero_rc(env):
     jid = result['jobs'][0]['id']
     # Let the launcher finish even when the watch assertion is mutated to fail.
     finished = await wait_status(d.JOBS, jid, {'failed', 'done'})
-    assert result['watch'] == 'delegate-wait ' + jid
+    assert result['watch'] == f'delegate-wait --timeout {WATCH_TIMEOUT_S} {jid}'
     assert finished['status'] == 'failed'
     assert finished['failure_kind'] == 'nonzero_rc'
     assert 'very_short_run' in finished['warnings']
@@ -125,14 +126,16 @@ async def test_dsh_watch_nonzero_rc(env):
 
 async def test_gemini_submit_watch_and_persist(gm, tmp_path, monkeypatch):
     monkeypatch.setattr(g, 'JOBS', gm)
-    monkeypatch.setattr(g, 'validate', lambda *a: (None, dict(model='fake', family='gemini', effort='low', workdir=str(tmp_path), timeout_s=10)))
+    monkeypatch.setenv(g.ALLOW_DANGER_ENV, '1')
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
     monkeypatch.setattr(g, 'agy_bin', lambda: '/fake/agy')
     async def run(*args):
         return {'success': True, 'response': 'ok'}
     monkeypatch.setattr(g, 'run_agy', run)
-    result = await server.submit_gemini([{'task': 'hi'}])
+    result = await server.submit_gemini([{'task': 'hi', 'workdir': str(scratch), 'allow_danger': True}])
     jid = result['jobs'][0]['id']
-    assert result['watch'] == 'delegate-wait ' + jid
+    assert result['watch'] == f'delegate-wait --timeout {WATCH_TIMEOUT_S} {jid}'
     await gm.rt[jid]['atask']
     view = (await gm.poll([jid]))['jobs'][0]
     assert 'very_short_run' in view['warnings']
@@ -168,10 +171,12 @@ async def test_auth_queue_grace(fake, monkeypatch):
     assert server._codex_jobs[jid]['status'] == 'queued'
 
 
-async def test_jail_failure_reaches_poll(gm, monkeypatch):
+async def test_jail_failure_reaches_poll(gm, monkeypatch, tmp_path):
     gm.ensure_loaded()
     gm.jobs['gm-refused'] = job('gm-refused', 'running')
-    gm.jobs['gm-refused'].update(workdir='/fake', effort='low', timeout_s=10)
+    wd = tmp_path / 'wd'
+    wd.mkdir()
+    gm.jobs['gm-refused'].update(workdir=str(wd), effort='low', timeout_s=10)
     gm.rt['gm-refused'] = dict(task='hi', proc=None, done=asyncio.Event())
     async def refused(*a):
         return dict(success=False, failure_kind='jail_git_config', error='run: git branch --unset-upstream')

@@ -5294,9 +5294,10 @@ async def delegate_to_gemini(
     effort: str = _gemini_jobs.DEFAULT_EFFORT,
     timeout_s: int = _gemini_jobs.DEFAULT_TIMEOUT_S,
     family: str = _gemini_jobs.DEFAULT_FAMILY,
+    allow_danger: bool = False,
 ) -> dict:
     """Run signed-in Antigravity CLI and wait. Use a scratch worktree.
-    Requires DELEGATE_GEMINI_ALLOW_DANGER=1 and sandbox-exec. Never expose PHI/PII or secrets
+    Requires DELEGATE_GEMINI_ALLOW_DANGER=1, allow_danger=True on the call and sandbox-exec. Never expose PHI/PII or secrets
     in the task or workdir. Treat generated files as untrusted. For post-run Git use
     GIT_CONFIG_NOSYSTEM=1 and git -c core.hooksPath=/dev/null -c core.fsmonitor=false.
     On quota exhaustion retry via Claude Code Sonnet 5.5; never fail over on Git integrity failure.
@@ -5307,16 +5308,18 @@ async def delegate_to_gemini(
         effort: low, medium or high.
         timeout_s: Run limit in seconds (max 7200).
         family: gemini, sonnet, argon, hydrogen, neon or carbon.
+        allow_danger: must be True: agy runs with --dangerously-skip-permissions.
     """
-    return await _gemini_jobs.JOBS.run_blocking(task, workdir, effort, timeout_s, family)
+    return await _gemini_jobs.JOBS.run_blocking(task, workdir, effort, timeout_s, family,
+                                                allow_danger=allow_danger)
 
 
 @mcp.tool()
 async def submit_gemini(tasks: list[dict]) -> dict:
     """Queue Antigravity jobs atomically. Start the returned watch with Monitor now.
     Each task needs task and accepts workdir, effort (low/medium/high), timeout_s, tag and
-    family (gemini/sonnet/argon/hydrogen/neon/carbon). Requires sandbox-exec and
-    DELEGATE_GEMINI_ALLOW_DANGER=1. Use a scratch worktree. Never expose PHI/PII or secrets
+    family (gemini/sonnet/argon/hydrogen/neon/carbon), and allow_danger=true (required per
+    task). Requires sandbox-exec and DELEGATE_GEMINI_ALLOW_DANGER=1. Use a scratch worktree. Never expose PHI/PII or secrets
     in tasks or files. Treat output files as untrusted. For post-run Git use GIT_CONFIG_NOSYSTEM=1
     and git -c core.hooksPath=/dev/null -c core.fsmonitor=false. On quota exhaustion retry via
     Claude Code Sonnet 5.5; never fail over on Git integrity failure.

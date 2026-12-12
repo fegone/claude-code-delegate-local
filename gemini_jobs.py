@@ -9,7 +9,7 @@ Send one NDJSON user event on stdin and read the final result event on stdout.
 
 Scope: jobs have an in-memory fast path and per-server snapshots in ~/.gemini-jobs.
 Dead sessions are recovered on first use; remote polls are read-only. Caps: DELEGATE_GEMINI_MAX_CONCURRENT (default 4), DELEGATE_GEMINI_MAX_QUEUE
-(default 32); one job per workdir at a time.
+(default 32); one job per workspace at a time across servers sharing the state directory.
 
 Privacy: Google consumer plan, no BAA. Never send PHI / patient data to it.
 
@@ -79,7 +79,7 @@ _SECRET_PATS = (
 
 # ── Isolation (Security veto H1, 2026-10-13) ───────────────────────────────────────
 # agy runs with --dangerously-skip-permissions (print mode cannot ask), so the only real
-# boundary is the OS. Layer 1: opt-in gate like Codex. Layer 2: macOS Seatbelt profile.
+# boundary is the OS. Require environment and task consent, a scratch tree and macOS Seatbelt.
 ALLOW_DANGER_ENV = "DELEGATE_GEMINI_ALLOW_DANGER"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # HOME is deny-by-default for reads (Security re-review 2026-10-13: a denylist missed ~/.claude.json,
@@ -517,7 +517,48 @@ def kill_group(proc) -> None:
         proc.kill()
 
 
-def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY) -> tuple[dict | None, dict]:
+def _scratch_allowed(real: str) -> bool:
+    """A dedicated work tree for one danger-mode job.
+
+    Allowed: an absolute directory owned by this user, not group/world-writable,
+    such as a scratch git worktree (Felix's small-fix flow runs Antigravity in
+    project worktrees). Refused: HOME itself or any of its ancestors, the MCP's
+    own cwd, credential/config stores (DENIED_DIRS, .codex included) and anything
+    inside them, and paths that workdir_forbidden() already rejects.
+    """
+    path = pathlib.Path(real)
+    home = pathlib.Path.home().resolve()
+    cwd = pathlib.Path.cwd().resolve()
+    tmp = pathlib.Path(tempfile.gettempdir()).resolve()
+    shared_tmp = {pathlib.Path(d).resolve() for d in ("/tmp", "/var/tmp")} | {tmp, *tmp.parents}
+    if (path == home or path in home.parents or path == cwd or path in cwd.parents
+            or path in shared_tmp or workdir_forbidden(real)):
+        return False
+    # Only trees inside HOME (project worktrees) or strictly inside a temp root.
+    temp_roots = {pathlib.Path(d).resolve() for d in ("/tmp", "/var/tmp")} | {tmp}
+    if home not in path.parents and not any(root in path.parents for root in temp_roots):
+        return False
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return False
+    for name in DENIED_DIRS:
+        protected = (home / name).resolve()
+        if protected == path or protected in path.parents or path in protected.parents:
+            return False
+    return True
+
+
+def _scratch_error(workdir: str) -> dict | None:
+    try:
+        if os.path.realpath(workdir, strict=True) == workdir and _scratch_allowed(workdir):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return {"success": False, "failure_kind": "workdir_forbidden",
+            "error": "workdir must be a dedicated work tree outside HOME root and credential stores"}
+
+
+def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, allow_danger: bool = False) -> tuple[dict | None, dict]:
     """Returns (error | None, normalized {workdir, effort, model, timeout_s, family})."""
     if not danger_allowed():
         return {"success": False,
@@ -552,18 +593,20 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY) -> 
             or not math.isfinite(timeout_s) or timeout_s <= 0):
         return {"success": False, "error": "timeout_s debe ser un número finito > 0"}, {}
     timeout_s = max(1, int(min(timeout_s, MAX_TIMEOUT_S)))
-    wd = os.path.abspath(os.path.expanduser(workdir))
-    if not os.path.isdir(wd):
-        return {"success": False, "error": f"workdir no existe: {wd}"}, {}
-    real = os.path.realpath(wd)
-    if workdir_forbidden(real):
+    if allow_danger is not True:
+        return {"success": False, "error": "Gemini requires explicit allow_danger=true for each task"}, {}
+    if not os.path.isabs(workdir):
         return {"success": False, "failure_kind": "workdir_forbidden",
-                "error": "workdir overlaps a protected job-state directory"}, {}
-    home = os.path.realpath(os.path.expanduser("~"))
-    denied = {os.path.join(home, d) for d in DENIED_DIRS}
-    if real in ("/", home) or any(real == p or real.startswith(p + os.sep) for p in denied):
-        return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}, {}
-    return None, {"workdir": wd, "effort": eff, "model": model, "timeout_s": timeout_s, "family": fam}
+                "error": "workdir must be an absolute directory"}, {}
+    if not os.path.isdir(workdir):
+        return {"success": False, "error": f"workdir no existe: {workdir}"}, {}
+    try:
+        wd = os.path.realpath(workdir, strict=True)
+    except (OSError, ValueError):
+        return {"success": False, "error": "workdir cannot be resolved"}, {}
+    if err := _scratch_error(wd):
+        return err, {}
+    return None, {"workdir": wd, "allow_danger": True, "effort": eff, "model": model, "timeout_s": timeout_s, "family": fam}
 
 
 AGY_SANDBOX_FLAG = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "1").lower() in ("1", "true", "yes")
@@ -719,6 +762,11 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
         pre = await preflight(profile_path, norm["workdir"], git_dirs)
         if pre:
             return {"success": False, "error": pre}
+        # Recheck after queueing and the asynchronous preflight, immediately before launch.
+        if not danger_allowed() or norm.get("allow_danger") is not True:
+            return {"success": False, "error": f"Requires {ALLOW_DANGER_ENV}=1 and allow_danger=true"}
+        if err := _scratch_error(norm["workdir"]):
+            return err
         guard = git_guard_snapshot(norm["workdir"])
         res = await _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc)
         bad = git_guard_check(guard, norm["workdir"])
@@ -822,10 +870,41 @@ def _owner_lock(base, sid):
     return fh
 
 
+def _checkout_root(workdir: str) -> str:
+    path = pathlib.Path(os.path.realpath(workdir))
+    for parent in (path, *path.parents):
+        if os.path.lexists(parent / ".git"):
+            return str(parent)
+    return str(path)
+
+
+def _claim_slots(root: str, cap: int):
+    base = state_dir()
+    # Case aliases and bind mounts of the same checkout share an identity.
+    info = os.stat(root)
+    key = f"{info.st_dev}-{info.st_ino}"
+    workspace = _owner_lock(base, f"workspace-{key}")
+    if workspace is None:
+        return [], "workspace_busy"
+    try:
+        for index in range(cap):
+            slot = _owner_lock(base, f"slot-{index}")
+            if slot is not None:
+                return [workspace, slot], None
+    except OSError:
+        workspace.close()
+        raise
+    workspace.close()
+    return [], "global_cap"
+
+
 class GeminiJobs:
     def __init__(self) -> None:
         if getattr(self, "owner_fh", None):
             self.owner_fh.close()
+        if getattr(self, "_retry", None):
+            self._retry.cancel()
+        self._retry = None
         self.loaded = False
         self.sid = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.owner_fh = None
@@ -894,8 +973,12 @@ class GeminiJobs:
                     j = {k: clean[k] for k in PUBLIC_FIELDS if k in clean}
                     j["id"] = jid
                     if j["status"] not in TERMINAL:
-                        j.update(status="killed_on_restart", finished_at=time.time(),
-                                 error="owner server restarted; previous job cannot be resumed; check the workdir")
+                        # EOF requests teardown from the managed group leader, but
+                        # a persisted PID cannot prove completion or identity.
+                        reason = ("queued job cannot be resumed" if j["status"] == "queued"
+                                  else "process group termination unconfirmed; check the workdir")
+                        j.update(status="lost", finished_at=time.time(),
+                                 error=f"owner server restarted; {reason}")
                     self.jobs.setdefault(jid, j)
                 # Save the adopted snapshot BEFORE removing the dead session's file.
                 if self.save():
@@ -944,7 +1027,8 @@ class GeminiJobs:
                 errors.append({"index": i, "error": f"tag '{tag}' was used in the last 10 minutes; pick a unique tag"})
                 continue
             err, norm = validate(t.get("task"), t.get("workdir", "."), t.get("effort", DEFAULT_EFFORT),
-                                 t.get("timeout_s", DEFAULT_TIMEOUT_S), t.get("family", DEFAULT_FAMILY))
+                                 t.get("timeout_s", DEFAULT_TIMEOUT_S), t.get("family", DEFAULT_FAMILY),
+                                 t.get("allow_danger", False))
             if err:
                 errors.append({"index": i, **err})
             else:
@@ -967,11 +1051,12 @@ class GeminiJobs:
                 "family": norm["family"],
                 "workdir": norm["workdir"], "timeout_s": norm["timeout_s"],
                 "task_preview": task.strip()[:60], "submitted_at": time.time(),
-                "root": os.path.realpath(norm["workdir"]), "queue_reason": "waiting_for_slot",
+                "root": _checkout_root(norm["workdir"]), "queue_reason": "waiting_for_slot",
             }
             if "tag" in norm:
                 self.jobs[jid]["tag"] = norm["tag"]
-            self.rt[jid] = {"task": task, "proc": None, "atask": None, "done": asyncio.Event(), "result": None}
+            self.rt[jid] = {"task": task, "allow_danger": norm.get("allow_danger", False),
+                            "proc": None, "atask": None, "done": asyncio.Event(), "result": None}
             self.queue.append(jid)
             out.append({"index": i, "id": jid, "status": "queued"})
         self._pump()
@@ -988,29 +1073,37 @@ class GeminiJobs:
 
     def _pump(self) -> None:
         cap = self._max_concurrent()
-        busy = {j["root"] for j in self._running()}
-        n = len(self._running())
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
         for jid in list(self.queue):
-            if n >= cap:
-                self.jobs[jid]["queue_reason"] = "global_cap"
-                continue
             j = self.jobs[jid]
-            if j["root"] in busy:
-                j["queue_reason"] = "workspace_busy"
+            try:
+                locks, reason = _claim_slots(j["root"], cap)
+            except OSError as exc:
+                self.queue.remove(jid)
+                j.update(status="failed", error=f"workspace lock unavailable: {redacted_exception(exc)}")
+                self._finish(jid, pump=False)
+                continue
+            if not locks:
+                j["queue_reason"] = reason
                 continue
             self.queue.remove(jid)
             j["status"] = "running"
             j["started_at"] = time.time()
             j.pop("queue_reason", None)
-            busy.add(j["root"])
-            n += 1
             rt = self.rt[jid]
+            rt["locks"] = locks
             rt["atask"] = asyncio.ensure_future(self._run(jid))
+            rt["atask"].add_done_callback(lambda _, key=jid: self._finish(key))
+        if self.queue:
+            # Another server may release a lock without any local event.
+            self._retry = asyncio.get_running_loop().call_later(0.5, self._pump)
         self.save()
 
     async def _run(self, jid: str) -> None:
         j, rt = self.jobs[jid], self.rt[jid]
-        norm = {"workdir": j["workdir"], "effort": j["effort"], "model": j["model"],
+        norm = {"allow_danger": rt.get("allow_danger", False), "workdir": j["workdir"], "effort": j["effort"], "model": j["model"],
                 "family": j.get("family", DEFAULT_FAMILY),
                 "timeout_s": j["timeout_s"]}
 
@@ -1019,7 +1112,7 @@ class GeminiJobs:
             j["pid"] = proc.pid
             self.save()
         try:
-            res = await run_agy(rt["task"], norm, on_proc)
+            res = _scratch_error(norm["workdir"]) or await run_agy(rt["task"], norm, on_proc)
             rt["result"] = res
             if j["status"] == "running":
                 j["failure_kind"] = res.get("failure_kind")
@@ -1040,22 +1133,38 @@ class GeminiJobs:
         except Exception as e:  # noqa: BLE001
             j["status"], j["error"] = "failed", redacted_exception(e)
         finally:
-            j["finished_at"] = time.time()
-            rt["task"] = ""
-            rt["proc"] = None
-            rt["done"].set()
+            self._finish(jid)
+
+    def _finish(self, jid: str, *, pump: bool = True) -> None:
+        rt = self.rt.get(jid)
+        if rt is None or rt["done"].is_set():
+            return
+        j = self.jobs[jid]
+        if j["status"] == "running":
+            j.update(status="cancelled", error="cancelled")
+        j["finished_at"] = time.time()
+        rt.update(task="", proc=None)
+        for lock in rt.pop("locks", []):
+            try:
+                lock.close()
+            except OSError as exc:
+                j.update(status="failed", error=redacted_exception(exc))
+        rt["done"].set()
+        if pump:
             self._pump()
 
     def _trim(self) -> None:
-        done = [k for k, j in self.jobs.items() if j["status"] in TERMINAL]
+        done = [k for k, j in self.jobs.items() if j["status"] in TERMINAL
+                and not self.rt.get(k, {}).get("locks")]
         for k in done[: max(0, len(done) - JOBS_KEEP)]:
             self.jobs.pop(k, None)
             self.rt.pop(k, None)
 
-    async def run_blocking(self, task: str, workdir: str, effort: str, timeout_s, family: str = DEFAULT_FAMILY) -> dict:
+    async def run_blocking(self, task: str, workdir: str, effort: str, timeout_s, family: str = DEFAULT_FAMILY,
+                           *, allow_danger: bool = False) -> dict:
         """delegate_to_gemini: same caps, per-workdir lock and kill_all as submit (L4)."""
         sub = await self.submit([{"task": task, "workdir": workdir, "effort": effort,
-                                  "timeout_s": timeout_s, "family": family}])
+                                  "timeout_s": timeout_s, "family": family, "allow_danger": allow_danger}])
         if "jobs" not in sub or "id" not in (sub["jobs"][0] if sub["jobs"] else {}):
             return sub if not sub.get("jobs") else {"success": False, **sub["jobs"][0]}
         jid = sub["jobs"][0]["id"]

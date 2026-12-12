@@ -114,6 +114,7 @@ async def test_result_parsing_and_trim(env):
     assert v["wall_s"] == 1.5 and "truncated, 500 words" in v["final_response"]
     assert len(v["final_response"].split()) < 320
     assert v["summary_untrusted"] is True
+    assert os.stat(os.path.join(v["out_dir"], "result.json")).st_mode & 0o077 == 0
 
 
 async def test_failed_status_and_missing_result(env):
@@ -347,9 +348,10 @@ async def test_waiter_exit_before_pid_publication_keeps_slot(env):
 
 def test_result_with_unknown_launcher_keeps_slot(env, monkeypatch):
     J = dsh_jobs.JOBS
-    out = env / "unknown-out"
-    out.mkdir()
+    out = env / "unknown" / "out"
+    out.mkdir(parents=True)
     (out / "launcher.pid").write_text("12345")
+    (out / "launcher.pid").chmod(0o600)
     (out / "result.json").write_text('{"status": "cancelled"}')
     j = {"id": "unknown", "status": "running", "out_dir": str(out)}
     locks = J.try_locks("/project", "/checkout")
@@ -526,6 +528,7 @@ async def test_submit_rejects_invalid_tag_atomically(env, tag):
 
 @pytest.mark.parametrize('second_tag', ['batch', 'other', None])
 async def test_submit_tag_metadata_and_watch(env, second_tag):
+    from delegate_state import WATCH_TIMEOUT_S
     from delegate_wait import read_jobs
 
     wd = workdir(env / 'tag-submit')
@@ -539,13 +542,14 @@ async def test_submit_tag_metadata_and_watch(env, second_tag):
     assert [snapshot[jid].get('tag') for jid in ids] == ['batch', second_tag]
     for jid in ids:
         await wait_status(dsh_jobs.JOBS, jid, {'done', 'failed'})
-    assert result['watch'] == 'delegate-wait ' + expected
+    assert result['watch'] == f'delegate-wait --timeout {WATCH_TIMEOUT_S} {expected}'
     assert 'watch_hint' not in result
 
 
 @pytest.mark.parametrize('age', [0, 601])
 async def test_submit_tag_reuse_across_calls(env, monkeypatch, age):
     import time
+    from delegate_state import WATCH_TIMEOUT_S
 
     monkeypatch.delenv('DELEGATE_WAIT_TAG_LOOKBACK_S', raising=False)
     jobs = dsh_jobs.JOBS
@@ -555,7 +559,8 @@ async def test_submit_tag_reuse_across_calls(env, monkeypatch, age):
     tagged = T(wd, 'ok', tag='batch')
     untagged = T(wd, 'ok')
     first = await jobs.submit([tagged, tagged])
-    assert first['watch'] == 'delegate-wait ' + ' '.join(job['id'] for job in first['jobs'])
+    ids_in_order = ' '.join(job['id'] for job in first['jobs'])
+    assert first['watch'] == f'delegate-wait --timeout {WATCH_TIMEOUT_S} {ids_in_order}'
     ids = {job['id'] for job in first['jobs']}
     if age:
         for jid in ids:

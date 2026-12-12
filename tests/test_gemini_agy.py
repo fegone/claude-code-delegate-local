@@ -92,7 +92,7 @@ def _alive(pid):
 
 
 async def test_success_parses_json_and_builds_argv(fake_agy, wd):
-    r = await _tool("delegate_to_gemini", "OK crea algo", wd)
+    r = await _tool("delegate_to_gemini", "OK crea algo", wd, allow_danger=True)
     assert r["success"] is True and r["status"] == "SUCCESS"
     assert r["response"] == "hecho gemini-3.8-flash-medium"
     assert r["conversation_id"] == "c-1" and r["usage"]["total_tokens"] == 7
@@ -163,14 +163,14 @@ async def test_managed_group_cancellation_closes_output_and_kills_descendants(tm
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 async def test_effort_maps_to_model(fake_agy, wd, effort):
-    r = await gemini_jobs.run_agy("OK x", gemini_jobs.validate("OK x", wd, effort, 30)[1])
+    r = await gemini_jobs.run_agy("OK x", gemini_jobs.validate("OK x", wd, effort, 30, allow_danger=True)[1])
     assert r["model"] == f"gemini-3.8-flash-{effort}"
     assert r["response"].endswith(f"gemini-3.8-flash-{effort}")
 
 
 @pytest.mark.parametrize("bad", ["max", "xhigh", "", "flash", "claude-opus", "gpt-oss-120b", "low; rm -rf /"])
 def test_effort_allowlist_refuses(wd, bad):
-    err, _ = gemini_jobs.validate("t", wd, bad, 30)
+    err, _ = gemini_jobs.validate("t", wd, bad, 30, allow_danger=True)
     if bad == "":  # empty means default
         assert err is None
     else:
@@ -184,7 +184,7 @@ def test_only_gemini_models_exposed():
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_sonnet_maps_to_model(wd, effort):
     assert gemini_jobs.model_for(effort, "sonnet") == f"claude-sonnet-5-5-{effort}"
-    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="sonnet")
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="sonnet", allow_danger=True)
     assert err is None
     assert norm["family"] == "sonnet"
     assert norm["model"] == f"claude-sonnet-5-5-{effort}"
@@ -192,7 +192,7 @@ def test_sonnet_maps_to_model(wd, effort):
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 async def test_sonnet_effort_runs_with_model(fake_agy, wd, effort):
-    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="sonnet")[1]
+    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="sonnet", allow_danger=True)[1]
     r = await gemini_jobs.run_agy("OK x", norm)
     assert r["model"] == f"claude-sonnet-5-5-{effort}"
     assert r["response"].endswith(f"claude-sonnet-5-5-{effort}")
@@ -201,7 +201,7 @@ async def test_sonnet_effort_runs_with_model(fake_agy, wd, effort):
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_argon_maps_to_model(wd, effort):
     assert gemini_jobs.model_for(effort, "argon") == f"gemini-4-argon-{effort}"
-    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="Argon")
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="Argon", allow_danger=True)
     assert err is None
     assert norm["family"] == "argon"
     assert norm["model"] == f"gemini-4-argon-{effort}"
@@ -209,7 +209,7 @@ def test_argon_maps_to_model(wd, effort):
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 async def test_argon_effort_runs_with_model_in_argv(fake_agy, wd, effort):
-    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="argon")[1]
+    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="argon", allow_danger=True)[1]
     r = await gemini_jobs.run_agy("OK x", norm)
     assert r["model"] == f"gemini-4-argon-{effort}"
     a = open(os.path.join(wd, "argv.txt")).read().split("\n")
@@ -217,7 +217,7 @@ async def test_argon_effort_runs_with_model_in_argv(fake_agy, wd, effort):
 
 
 def test_argon_bad_effort_rejected(wd):
-    err, _ = gemini_jobs.validate("t", wd, "max", 30, family="argon")
+    err, _ = gemini_jobs.validate("t", wd, "max", 30, family="argon", allow_danger=True)
     assert err and "effort inválido" in err["error"] and "gemini-4-argon-*" in err["error"]
 
 
@@ -225,7 +225,7 @@ def test_argon_bad_effort_rejected(wd):
 @pytest.mark.parametrize("family", ["hydrogen", "Hydrogen"])
 def test_hydrogen_maps_to_model(wd, effort, family):
     assert gemini_jobs.model_for(effort, "hydrogen") == f"gemini-4-hydrogen-{effort}"
-    err, norm = gemini_jobs.validate("t", wd, effort, 30, family=family)
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family=family, allow_danger=True)
     assert err is None
     assert norm["family"] == "hydrogen"
     assert norm["model"] == f"gemini-4-hydrogen-{effort}"
@@ -233,7 +233,7 @@ def test_hydrogen_maps_to_model(wd, effort, family):
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 async def test_hydrogen_effort_runs_with_model_in_argv(fake_agy, wd, effort):
-    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="hydrogen")[1]
+    norm = gemini_jobs.validate("OK x", wd, effort, 30, family="hydrogen", allow_danger=True)[1]
     r = await gemini_jobs.run_agy("OK x", norm)
     assert r["model"] == f"gemini-4-hydrogen-{effort}"
     a = open(os.path.join(wd, "argv.txt")).read().split("\n")
@@ -241,7 +241,7 @@ async def test_hydrogen_effort_runs_with_model_in_argv(fake_agy, wd, effort):
 
 
 def test_hydrogen_bad_effort_rejected(wd):
-    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="hydrogen")
+    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="hydrogen", allow_danger=True)
     assert err and "effort inválido" in err["error"] and "gemini-4-hydrogen-*" in err["error"]
 
 
@@ -254,7 +254,7 @@ def test_only_hydrogen_models_exposed():
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_neon_maps_to_model(wd, effort):
     assert gemini_jobs.model_for(effort, "neon") == f"gemini-4-neon-{effort}"
-    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="Neon")
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="Neon", allow_danger=True)
     assert err is None
     assert norm["family"] == "neon"
     assert norm["model"] == f"gemini-4-neon-{effort}"
@@ -264,7 +264,7 @@ def test_neon_only_exposes_supported_efforts(wd):
     assert set(gemini_jobs.NEON_MODELS) == {
         f"gemini-4-neon-{effort}" for effort in ("low", "medium", "high")
     }
-    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="neon")
+    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="neon", allow_danger=True)
     assert err and "effort inválido" in err["error"] and "gemini-4-neon-*" in err["error"]
 
 
@@ -274,7 +274,7 @@ async def test_submit_neon_defaults_to_medium(wd, monkeypatch):
     monkeypatch.setattr(jobs, "ensure_loaded", lambda: True)
     monkeypatch.setattr(jobs, "_pump", lambda: None)
     monkeypatch.setattr(jobs, "save", lambda: None)
-    result = await jobs.submit([{"task": "t", "workdir": wd, "family": "neon"}])
+    result = await jobs.submit([{"allow_danger": True, "task": "t", "workdir": wd, "family": "neon"}])
     job = jobs.jobs[result["jobs"][0]["id"]]
     assert job["effort"] == "medium"
     assert job["model"] == "gemini-4-neon-medium"
@@ -282,7 +282,7 @@ async def test_submit_neon_defaults_to_medium(wd, monkeypatch):
 
 @pytest.mark.parametrize("bad", ["opus", "claude-opus", "gpt-oss", "gpt-oss-120b", "other", "claude-sonnet", "argon-4", "gemini-4"])
 def test_invalid_family_rejected(wd, bad):
-    err, _ = gemini_jobs.validate("t", wd, "medium", 30, family=bad)
+    err, _ = gemini_jobs.validate("t", wd, "medium", 30, family=bad, allow_danger=True)
     assert err and "family inválido" in err["error"]
     assert "Solo se admiten 'gemini', 'sonnet', 'argon', 'hydrogen', 'neon' y 'carbon'" in err["error"]
 
@@ -290,30 +290,30 @@ def test_invalid_family_rejected(wd, bad):
 def test_opus_and_gpt_oss_rejected(wd):
     # Neither claude-opus-* nor gpt-oss-* are exposed in any family or effort
     for bad in ("opus", "claude-opus", "claude-opus-4", "gpt-oss", "gpt-oss-120b"):
-        err_fam, _ = gemini_jobs.validate("t", wd, "medium", 30, family=bad)
+        err_fam, _ = gemini_jobs.validate("t", wd, "medium", 30, family=bad, allow_danger=True)
         assert err_fam and "family inválido" in err_fam["error"]
-        err_eff_sonnet, _ = gemini_jobs.validate("t", wd, bad, 30, family="sonnet")
+        err_eff_sonnet, _ = gemini_jobs.validate("t", wd, bad, 30, family="sonnet", allow_danger=True)
         assert err_eff_sonnet and "effort inválido" in err_eff_sonnet["error"]
-        err_eff_gemini, _ = gemini_jobs.validate("t", wd, bad, 30, family="gemini")
+        err_eff_gemini, _ = gemini_jobs.validate("t", wd, bad, 30, family="gemini", allow_danger=True)
         assert err_eff_gemini and "effort inválido" in err_eff_gemini["error"]
     for m in list(gemini_jobs.GEMINI_MODELS) + list(gemini_jobs.SONNET_MODELS):
         assert "opus" not in m and "gpt" not in m
 
 
 async def test_non_success_status_is_error_and_redacted(fake_agy, wd):
-    r = await gemini_jobs.run_agy("FAIL", gemini_jobs.validate("FAIL", wd, "low", 30)[1])
+    r = await gemini_jobs.run_agy("FAIL", gemini_jobs.validate("FAIL", wd, "low", 30, allow_danger=True)[1])
     assert r["success"] is False and "status='ERROR'" in r["error"] and "rc=1" in r["error"]
     assert "abc123secret" not in r["error"] and "abcdefghijklmnop1234" not in r["error"]
 
 
 async def test_garbage_output_is_error_with_redacted_tail(fake_agy, wd):
-    r = await gemini_jobs.run_agy("GARBAGE", gemini_jobs.validate("GARBAGE", wd, "low", 30)[1])
+    r = await gemini_jobs.run_agy("GARBAGE", gemini_jobs.validate("GARBAGE", wd, "low", 30, allow_danger=True)[1])
     assert r["success"] is False and "no devolvió JSON" in r["error"] and "rc=2" in r["error"]
     assert "ABCDEFGHIJKLMNOP1234" not in r["error"] and "[REDACTED]" in r["error"]
 
 
 async def test_timeout_kills_process_group(fake_agy, wd):
-    norm = gemini_jobs.validate("SLEEP", wd, "low", 1)[1]
+    norm = gemini_jobs.validate("SLEEP", wd, "low", 1, allow_danger=True)[1]
     t0 = time.time()
     r = await gemini_jobs.run_agy("SLEEP", norm)
     assert time.time() - t0 < 10
@@ -325,9 +325,9 @@ async def test_timeout_kills_process_group(fake_agy, wd):
 
 async def test_missing_binary_clean_error_and_import_ok(wd, monkeypatch):
     monkeypatch.setenv("DELEGATE_AGY_BIN", "/nonexistent/agy")
-    r = await _tool("delegate_to_gemini", "OK", wd)
+    r = await _tool("delegate_to_gemini", "OK", wd, allow_danger=True)
     assert r["success"] is False and "agy binary no encontrado" in r["error"]
-    s = await gemini_jobs.JOBS.submit([{"task": "OK", "workdir": wd}])
+    s = await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK", "workdir": wd}])
     assert s["success"] is False and "agy binary no encontrado" in s["error"]
     monkeypatch.delenv("DELEGATE_AGY_BIN")
     monkeypatch.setattr(gemini_jobs.shutil, "which", lambda _n: None)
@@ -335,14 +335,14 @@ async def test_missing_binary_clean_error_and_import_ok(wd, monkeypatch):
 
 
 def test_workdir_guards(tmp_path):
-    assert "no existe" in gemini_jobs.validate("t", str(tmp_path / "nope"), "low", 5)[0]["error"]
-    assert gemini_jobs.validate("t", "/", "low", 5)[0]
-    assert gemini_jobs.validate("t", os.path.expanduser("~"), "low", 5)[0]
-    assert gemini_jobs.validate("t", os.path.expanduser("~/.ssh"), "low", 5)[0]
-    assert gemini_jobs.validate("  ", str(tmp_path), "low", 5)[0]
-    assert gemini_jobs.validate("t", os.path.expanduser("~/.gemini"), "low", 5)[0]  # L1
+    assert "no existe" in gemini_jobs.validate("t", str(tmp_path / "nope"), "low", 5, allow_danger=True)[0]["error"]
+    assert gemini_jobs.validate("t", "/", "low", 5, allow_danger=True)[0]
+    assert gemini_jobs.validate("t", os.path.expanduser("~"), "low", 5, allow_danger=True)[0]
+    assert gemini_jobs.validate("t", os.path.expanduser("~/.ssh"), "low", 5, allow_danger=True)[0]
+    assert gemini_jobs.validate("  ", str(tmp_path), "low", 5, allow_danger=True)[0]
+    assert gemini_jobs.validate("t", os.path.expanduser("~/.gemini"), "low", 5, allow_danger=True)[0]  # L1
     for bad in (float("nan"), float("inf"), -1, 0, True, "5"):  # L5
-        assert "timeout_s" in gemini_jobs.validate("t", str(tmp_path), "low", bad)[0]["error"]
+        assert "timeout_s" in gemini_jobs.validate("t", str(tmp_path), "low", bad, allow_danger=True)[0]["error"]
 
 
 async def _wait_status(jid, want, secs=10):
@@ -356,7 +356,7 @@ async def _wait_status(jid, want, secs=10):
 
 
 async def test_submit_poll_done(fake_agy, wd):
-    s = await gemini_jobs.JOBS.submit([{"task": "OK hola", "workdir": wd, "effort": "medium"}])
+    s = await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK hola", "workdir": wd, "effort": "medium"}])
     jid = s["jobs"][0]["id"]
     v = await _wait_status(jid, {"done", "failed"})
     assert v["status"] == "done" and v["final_response"] == "hecho gemini-3.8-flash-medium"
@@ -364,15 +364,15 @@ async def test_submit_poll_done(fake_agy, wd):
 
 
 async def test_submit_atomic_rejects_all_on_one_bad(fake_agy, wd):
-    s = await gemini_jobs.JOBS.submit([{"task": "OK", "workdir": wd}, {"task": "OK", "workdir": wd, "effort": "max"}])
+    s = await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK", "workdir": wd}, {"allow_danger": True, "task": "OK", "workdir": wd, "effort": "max"}])
     assert s["success"] is False and s["jobs"][0]["index"] == 1
     assert gemini_jobs.JOBS.jobs == {}
 
 
 async def test_submit_atomic_rejects_bad_family(fake_agy, wd):
     s = await gemini_jobs.JOBS.submit([
-        {"task": "OK 1", "workdir": wd, "family": "sonnet"},
-        {"task": "OK 2", "workdir": wd, "family": "opus"},
+        {"allow_danger": True, "task": "OK 1", "workdir": wd, "family": "sonnet"},
+        {"allow_danger": True, "task": "OK 2", "workdir": wd, "family": "opus"},
     ])
     assert s["success"] is False and s["jobs"][0]["index"] == 1
     assert "family inválido" in s["jobs"][0]["error"]
@@ -381,8 +381,8 @@ async def test_submit_atomic_rejects_bad_family(fake_agy, wd):
 
 async def test_submit_gemini_tool_atomic_rejects_bad_family(wd):
     s = await _tool("submit_gemini", [
-        {"task": "OK 1", "workdir": wd, "family": "gemini"},
-        {"task": "OK 2", "workdir": wd, "family": "invalid_family"},
+        {"allow_danger": True, "task": "OK 1", "workdir": wd, "family": "gemini"},
+        {"allow_danger": True, "task": "OK 2", "workdir": wd, "family": "invalid_family"},
     ])
     assert s["success"] is False
     assert s["jobs"][0]["index"] == 1
@@ -391,11 +391,11 @@ async def test_submit_gemini_tool_atomic_rejects_bad_family(wd):
 
 
 async def test_delegate_and_submit_sonnet_success(fake_agy, wd):
-    r = await _tool("delegate_to_gemini", "OK sonnet", wd, effort="high", family="sonnet")
+    r = await _tool("delegate_to_gemini", "OK sonnet", wd, effort="high", family="sonnet", allow_danger=True)
     assert r["success"] is True and r["status"] == "SUCCESS"
     assert r["model"] == "claude-sonnet-5-5-high"
     assert r["response"] == "hecho claude-sonnet-5-5-high"
-    s = await gemini_jobs.JOBS.submit([{"task": "OK sub", "workdir": wd, "effort": "low", "family": "sonnet"}])
+    s = await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK sub", "workdir": wd, "effort": "low", "family": "sonnet"}])
     jid = s["jobs"][0]["id"]
     v = await _wait_status(jid, {"done", "failed"})
     assert v["status"] == "done" and v["final_response"] == "hecho claude-sonnet-5-5-low"
@@ -403,7 +403,7 @@ async def test_delegate_and_submit_sonnet_success(fake_agy, wd):
 
 
 async def test_cancel_running_kills_tree(fake_agy, wd):
-    s = await gemini_jobs.JOBS.submit([{"task": "SLEEP", "workdir": wd, "timeout_s": 60}])
+    s = await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "SLEEP", "workdir": wd, "timeout_s": 60}])
     jid = s["jobs"][0]["id"]
     await _wait_status(jid, {"running"})
     for _ in range(100):
@@ -420,9 +420,9 @@ async def test_cancel_running_kills_tree(fake_agy, wd):
 
 
 async def test_same_workdir_serialized_and_queued_cancel(fake_agy, wd):
-    a = (await gemini_jobs.JOBS.submit([{"task": "SLEEP", "workdir": wd, "timeout_s": 60}]))["jobs"][0]["id"]
+    a = (await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "SLEEP", "workdir": wd, "timeout_s": 60}]))["jobs"][0]["id"]
     await _wait_status(a, {"running"})
-    b = (await gemini_jobs.JOBS.submit([{"task": "OK", "workdir": wd}]))["jobs"][0]["id"]
+    b = (await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK", "workdir": wd}]))["jobs"][0]["id"]
     v = (await gemini_jobs.JOBS.poll([b]))["jobs"][0]
     assert v["status"] == "queued" and v["queue_reason"] == "workspace_busy"
     assert (await gemini_jobs.JOBS.cancel(b))["status"] == "cancelled"
@@ -438,9 +438,9 @@ async def test_tools_registered():
 
 async def test_gate_refuses_without_allow_danger(fake_agy, wd, monkeypatch):
     monkeypatch.delenv("DELEGATE_GEMINI_ALLOW_DANGER")
-    r = await _tool("delegate_to_gemini", "OK", wd)
+    r = await _tool("delegate_to_gemini", "OK", wd, allow_danger=True)
     assert r["success"] is False and "DELEGATE_GEMINI_ALLOW_DANGER=1" in r["error"]
-    s = await _tool("submit_gemini", [{"task": "OK", "workdir": wd}])
+    s = await _tool("submit_gemini", [{"allow_danger": True, "task": "OK", "workdir": wd}])
     assert s["success"] is False and "DELEGATE_GEMINI_ALLOW_DANGER=1" in str(s)
     assert not os.path.exists(os.path.join(wd, "argv.txt"))  # nothing ran
 
@@ -453,14 +453,14 @@ async def test_runs_under_sandbox_exec(fake_agy, wd, monkeypatch):
         seen["cmd"] = cmd
         return await real(*cmd, **kw)
     monkeypatch.setattr(gemini_jobs, "start_managed_process", spy)
-    r = await _tool("delegate_to_gemini", "OK", wd)
+    r = await _tool("delegate_to_gemini", "OK", wd, allow_danger=True)
     assert r["success"] is True
     assert seen["cmd"][0] == gemini_jobs.SANDBOX_EXEC and seen["cmd"][1] == "-f"
 
 
 async def test_fails_closed_without_sandbox_exec(fake_agy, wd, monkeypatch):
     monkeypatch.setattr(gemini_jobs, "sandbox_available", lambda: False)
-    r = await _tool("delegate_to_gemini", "OK", wd)
+    r = await _tool("delegate_to_gemini", "OK", wd, allow_danger=True)
     assert r["success"] is False and "sandbox-exec" in r["error"]
     assert not os.path.exists(os.path.join(wd, "argv.txt"))
 
@@ -606,7 +606,7 @@ def test_profile_denies_browser_launchers(tmp_path, request):
 
 
 async def test_leftover_children_killed_after_normal_exit(fake_agy, wd):
-    r = await _tool("delegate_to_gemini", "LEAVE", wd)
+    r = await _tool("delegate_to_gemini", "LEAVE", wd, allow_danger=True)
     assert r["success"] is True
     pid = int(open(os.path.join(wd, "child.pid")).read())
     await asyncio.sleep(0.3)
@@ -614,10 +614,10 @@ async def test_leftover_children_killed_after_normal_exit(fake_agy, wd):
 
 
 async def test_blocking_call_shares_caps_lock_and_kill_all(fake_agy, wd):
-    t = asyncio.ensure_future(_tool("delegate_to_gemini", "SLEEP", wd, timeout_s=60))
+    t = asyncio.ensure_future(_tool("delegate_to_gemini", "SLEEP", wd, timeout_s=60, allow_danger=True))
     await asyncio.sleep(0.8)
     assert len(gemini_jobs.JOBS.jobs) == 1  # registered in the same store as submit (L4)
-    b = (await gemini_jobs.JOBS.submit([{"task": "OK", "workdir": wd}]))["jobs"][0]["id"]
+    b = (await gemini_jobs.JOBS.submit([{"allow_danger": True, "task": "OK", "workdir": wd}]))["jobs"][0]["id"]
     v = (await gemini_jobs.JOBS.poll([b]))["jobs"][0]
     assert v["status"] == "queued" and v["queue_reason"] == "workspace_busy"
     for _ in range(100):
@@ -632,7 +632,7 @@ async def test_blocking_call_shares_caps_lock_and_kill_all(fake_agy, wd):
 
 
 async def test_blocking_call_cancel_kills_job(fake_agy, wd):
-    t = asyncio.ensure_future(_tool("delegate_to_gemini", "SLEEP", wd, timeout_s=60))
+    t = asyncio.ensure_future(_tool("delegate_to_gemini", "SLEEP", wd, timeout_s=60, allow_danger=True))
     await asyncio.sleep(0.8)
     t.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -646,7 +646,9 @@ async def test_blocking_call_cancel_kills_job(fake_agy, wd):
 @pytest.mark.skipif(os.getenv("DELEGATE_GEMINI_REAL_TEST") != "1" or not gemini_jobs.agy_bin(),
                     reason="real agy: set DELEGATE_GEMINI_REAL_TEST=1 (uses the user's quota)")
 async def test_real_agy_hello(tmp_path):
-    r = await _tool("delegate_to_gemini", "Create hello.txt with one line: hi", str(tmp_path), timeout_s=120)
+    tmp_path = tmp_path / "scratch"
+    tmp_path.mkdir()
+    r = await _tool("delegate_to_gemini", "Create hello.txt with one line: hi", str(tmp_path), timeout_s=120, allow_danger=True)
     assert r["success"] is True and (tmp_path / "hello.txt").exists()
 
 
@@ -656,25 +658,25 @@ def test_auth_failure_gets_clear_jail_error():
     assert out["success"] is False and "agy session not readable in the jail" in out["error"]
 
 
-def test_default_effort_is_medium():
+def test_default_effort_is_medium(wd):
     # Felix 2026-10-14: Gemini runs at medium unless the caller asks otherwise.
     import inspect
     import server
     assert gemini_jobs.DEFAULT_EFFORT == "medium"
     assert inspect.signature(server.delegate_to_gemini).parameters["effort"].default == "medium"
-    assert gemini_jobs.validate("t", ".", "", 5)[1]["model"] == "gemini-3.8-flash-medium"
+    assert gemini_jobs.validate("t", wd, "", 5, allow_danger=True)[1]["model"] == "gemini-3.8-flash-medium"
 
 
-def test_default_family_is_gemini():
+def test_default_family_is_gemini(wd):
     import inspect
     import server
     assert gemini_jobs.DEFAULT_FAMILY == "gemini"
     assert inspect.signature(server.delegate_to_gemini).parameters["family"].default == "gemini"
-    err, norm = gemini_jobs.validate("t", ".", "medium", 5)
+    err, norm = gemini_jobs.validate("t", wd, "medium", 5, allow_danger=True)
     assert err is None
     assert norm["family"] == "gemini"
     assert norm["model"] == "gemini-3.8-flash-medium"
-    err_empty, norm_empty = gemini_jobs.validate("t", ".", "", 5, family="")
+    err_empty, norm_empty = gemini_jobs.validate("t", wd, "", 5, family="", allow_danger=True)
     assert err_empty is None
     assert norm_empty["family"] == "gemini"
     assert norm_empty["model"] == "gemini-3.8-flash-medium"
@@ -773,7 +775,7 @@ def test_repo_config_with_credentials_refuses_job(tmp_path, line):
 @pytest.mark.asyncio
 async def test_run_refuses_job_with_credentialed_remote(fake_agy, tmp_path):
     home, main, wt = _worktree(tmp_path, remote="https://tok:secret@github.com/o/r.git")
-    r = await gemini_jobs.run_agy("T", {"workdir": str(wt), "model": "m", "effort": "low", "timeout_s": 5})
+    r = await gemini_jobs.run_agy("T", {"allow_danger": True, "workdir": str(wt), "model": "m", "effort": "low", "timeout_s": 5})
     assert r["success"] is False and "credencial" in r["error"] and "secret" not in r["error"]
 
 
@@ -800,7 +802,7 @@ async def test_run_agy_returns_preflight_error_without_launching_agy(fake_agy, w
     async def bad(*a, **k):
         return "el sandbox no puede acceder a x"
     monkeypatch.setattr(gemini_jobs, "preflight", bad)
-    r = await gemini_jobs.run_agy("T", {"workdir": wd, "model": "m", "effort": "low", "timeout_s": 5})
+    r = await gemini_jobs.run_agy("T", {"allow_danger": True, "workdir": wd, "model": "m", "effort": "low", "timeout_s": 5})
     assert r["success"] is False and "sandbox" in r["error"]
     assert not os.path.exists(os.path.join(wd, "argv.txt"))
 
@@ -826,7 +828,7 @@ def test_private_agy_home_is_a_copy_and_cleaned(tmp_path, request):
 async def test_run_agy_deletes_private_home_after_job(fake_agy, wd):
     import glob, tempfile
     before = set(glob.glob(os.path.join(tempfile.gettempdir(), "agy-home-*")))
-    r = await gemini_jobs.run_agy("T", {"workdir": wd, "model": "m", "effort": "low", "timeout_s": 20})
+    r = await gemini_jobs.run_agy("T", {"allow_danger": True, "workdir": wd, "model": "m", "effort": "low", "timeout_s": 20})
     assert r.get("success") in (True, False)
     assert set(glob.glob(os.path.join(tempfile.gettempdir(), "agy-home-*"))) == before
 
@@ -986,10 +988,12 @@ async def test_run_agy_fails_loudly_when_git_changes_during_job(fake_agy, tmp_pa
     async def fake_jailed(*a, **k):
         (main / ".git" / "hooks" / "post-commit").write_text("#!/bin/sh\n")   # simulate a bypass
         return {"success": True, "response": "ok"}
+    # Exercise the independent integrity guard with a simulated launcher.
+    monkeypatch.setattr(gemini_jobs, "_scratch_error", lambda _: None)
     monkeypatch.setattr(gemini_jobs, "_run_agy_jailed", fake_jailed)
     monkeypatch.setattr(gemini_jobs, "make_agy_home", lambda *a, **k: str(tmp_path / "ah"))
     (tmp_path / "ah").mkdir()
-    r = await gemini_jobs.run_agy("T", {"workdir": str(main), "model": "m", "effort": "low", "timeout_s": 5})
+    r = await gemini_jobs.run_agy("T", {"allow_danger": True, "workdir": str(main), "model": "m", "effort": "low", "timeout_s": 5})
     assert r["success"] is False and "INTEGRIDAD" in r["error"]
 
 
@@ -1044,10 +1048,12 @@ async def test_git_integrity_failure_drops_quota_failover(fake_agy, tmp_path, mo
     async def fake_jailed(*a, **k):
         (main / ".git" / "hooks" / "post-commit").write_text("#!/bin/sh\n")
         return {"success": False, "error": "CUOTA", "quota_exhausted": True, "failover": "anthropic-sonnet-5-5"}
+    # Exercise the independent integrity guard with a simulated launcher.
+    monkeypatch.setattr(gemini_jobs, "_scratch_error", lambda _: None)
     monkeypatch.setattr(gemini_jobs, "_run_agy_jailed", fake_jailed)
     monkeypatch.setattr(gemini_jobs, "make_agy_home", lambda *a, **k: str(tmp_path / "ah"))
     (tmp_path / "ah").mkdir()
-    r = await gemini_jobs.run_agy("T", {"workdir": str(main), "model": "m", "effort": "low", "timeout_s": 5})
+    r = await gemini_jobs.run_agy("T", {"allow_danger": True, "workdir": str(main), "model": "m", "effort": "low", "timeout_s": 5})
     assert "INTEGRIDAD" in r["error"]
     assert "quota_exhausted" not in r and "failover" not in r
 
@@ -1079,7 +1085,7 @@ def test_private_home_sets_default_keychain(tmp_path):
 @pytest.mark.parametrize('tag', ['', 'Upper', 'bad_tag', 'a\n', 'a' * 41, None])
 async def test_submit_rejects_invalid_tag_atomically(wd, tag):
     result = await gemini_jobs.JOBS.submit([
-        {'task': 'OK', 'workdir': wd}, {'task': 'OK', 'workdir': wd, 'tag': tag},
+        {'allow_danger': True, 'task': 'OK', 'workdir': wd}, {'allow_danger': True, 'task': 'OK', 'workdir': wd, 'tag': tag},
     ])
     assert result['success'] is False
     assert result['jobs'][0]['index'] == 1
@@ -1093,8 +1099,8 @@ async def test_submit_tag_metadata_and_watch(wd, monkeypatch, second_tag):
 
     monkeypatch.setattr(gemini_jobs, 'agy_bin', lambda: '/fake/agy')
     monkeypatch.setattr(gemini_jobs.JOBS, '_pump', lambda: None)
-    tasks = [{'task': 'OK', 'workdir': wd, 'tag': 'batch'},
-             {'task': 'OK', 'workdir': wd}]
+    tasks = [{'allow_danger': True, 'task': 'OK', 'workdir': wd, 'tag': 'batch'},
+             {'allow_danger': True, 'task': 'OK', 'workdir': wd}]
     if second_tag is not None:
         tasks[1]['tag'] = second_tag
     result = await gemini_jobs.JOBS.submit(tasks)
@@ -1102,7 +1108,7 @@ async def test_submit_tag_metadata_and_watch(wd, monkeypatch, second_tag):
     expected = ' '.join(ids)
     snapshot = read_jobs(ids)
     assert [snapshot[jid].get('tag') for jid in ids] == ['batch', second_tag]
-    assert result['watch'] == 'delegate-wait ' + expected
+    assert result['watch'] == 'delegate-wait --timeout 14520 ' + expected
     assert 'watch_hint' not in result
 
 
@@ -1114,10 +1120,10 @@ async def test_submit_tag_reuse_across_calls(wd, monkeypatch, age):
     monkeypatch.setattr(gemini_jobs, 'agy_bin', lambda: '/fake/agy')
     jobs = gemini_jobs.JOBS
     monkeypatch.setattr(jobs, '_pump', lambda: None)
-    tagged = {'task': 'OK', 'workdir': wd, 'tag': 'batch'}
-    untagged = {'task': 'OK', 'workdir': wd}
+    tagged = {'allow_danger': True, 'task': 'OK', 'workdir': wd, 'tag': 'batch'}
+    untagged = {'allow_danger': True, 'task': 'OK', 'workdir': wd}
     first = await jobs.submit([tagged, tagged])
-    assert first['watch'] == 'delegate-wait ' + ' '.join(job['id'] for job in first['jobs'])
+    assert first['watch'] == 'delegate-wait --timeout 14520 ' + ' '.join(job['id'] for job in first['jobs'])
     ids = {job['id'] for job in first['jobs']}
     if age:
         for jid in ids:
@@ -1141,14 +1147,14 @@ async def test_submit_tag_reuse_across_calls(wd, monkeypatch, age):
 @pytest.mark.parametrize("family", ["carbon", "Carbon"])
 def test_carbon_maps_to_model(wd, effort, family):
     assert gemini_jobs.model_for(effort, "carbon") == f"gemini-4-carbon-{effort}"
-    err, norm = gemini_jobs.validate("t", wd, effort, 30, family=family)
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family=family, allow_danger=True)
     assert err is None
     assert norm["family"] == "carbon"
     assert norm["model"] == f"gemini-4-carbon-{effort}"
 
 
 def test_carbon_bad_effort_rejected(wd):
-    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="carbon")
+    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="carbon", allow_danger=True)
     assert err and "effort inválido" in err["error"] and "gemini-4-carbon-*" in err["error"]
 
 

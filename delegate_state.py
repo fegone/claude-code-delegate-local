@@ -16,6 +16,9 @@ TERMINAL = frozenset({'done', 'failed', 'cancelled', 'timeout', 'auth_failed', '
 METADATA_FIELDS = ('persist_error', 'warnings', 'truncated', 'final_response_length', 'failure_kind', 'tag')
 TAG_PATTERN = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 TAG_LOOKBACK_S = 600
+WATCH_GRACE_S = 120
+# Allow a maximum-length job to run after waiting behind another.
+WATCH_TIMEOUT_S = 2 * 7200 + WATCH_GRACE_S
 
 
 def tag_lookback_seconds(default=TAG_LOOKBACK_S) -> float:
@@ -123,7 +126,7 @@ def workdir_forbidden(workdir, extra=()) -> bool:
 
 def watch_fields(ids, tag=None, expect=None) -> dict:
     args = list(ids)
-    return {'watch': shlex.join(['delegate-wait', *args])}
+    return {'watch': shlex.join(['delegate-wait', '--timeout', str(WATCH_TIMEOUT_S), *args])}
 
 
 def owner_alive(base: Path, sid: str) -> bool:
@@ -170,9 +173,10 @@ def sanitize_snapshot(jid, raw) -> dict | None:
     for key in ('model', 'final_response', 'error'):
         if not isinstance(job.get(key), str):
             job[key] = None
-    for key in ('started_at', 'finished_at', 'submitted_at', 'elapsed_s'):
+    for key in ('started_at', 'finished_at', 'submitted_at', 'elapsed_s', 'timeout_s'):
         value = job.get(key)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not -sys.float_info.max <= value <= sys.float_info.max):
             job.pop(key, None)
     for key in METADATA_FIELDS:
         job.pop(key, None)
@@ -227,6 +231,7 @@ def remote_jobs(base: Path, ids=None, exclude_sid=None, since=None) -> dict:
         if not isinstance(jobs, dict) or not isinstance(server, dict):
             continue
         alive = owner_alive(base, sid)
+        saved_at = server.get('saved_at')
         for jid, raw in jobs.items():
             if ids is not None and jid not in ids:
                 continue
@@ -238,6 +243,10 @@ def remote_jobs(base: Path, ids=None, exclude_sid=None, since=None) -> dict:
                 if submitted is None or submitted < since:
                     continue
             job['owner'] = {'sid': sid, 'pid': server.get('pid'), 'alive': alive}
+            job.pop('snapshot_saved_at', None)
+            if (isinstance(saved_at, (int, float)) and not isinstance(saved_at, bool)
+                    and 0 < saved_at <= sys.float_info.max):
+                job['snapshot_saved_at'] = saved_at
             if not alive and job['status'] not in TERMINAL:
                 job.update(status='lost', error='owner server is gone; the job can no longer progress')
             start = job.get('started_at') or job.get('submitted_at')

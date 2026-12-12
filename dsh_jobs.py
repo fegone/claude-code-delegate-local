@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import stat
@@ -25,6 +26,7 @@ import sys
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, read_json, owner_alive, tag_recently_used, valid_tag, watch_fields
 
@@ -33,6 +35,7 @@ DEFAULT_TIMEOUT_S = 2400
 POLL_WORDS = 300
 POLL_CHARS = 4000
 JOBS_KEEP = 200
+MAX_RESULT_BYTES = 1024 * 1024
 CANCEL_WAIT_S = 15
 TERM_WAIT_S = 2
 LAUNCHER_PID_WAIT_S = 30
@@ -42,7 +45,8 @@ WAITER_EXIT_GRACE_S = 15
 TERMINAL = frozenset({"done", "failed", "timeout", "cancelled", "lost"})
 # Xiaomi Token Plan terms forbid automation: these aliases never run from submit_dsh.
 REFUSED_AUTOMATED = ("mimo", "xiaomi")
-DENIED_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".claude", "Library")
+DENIED_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".gemini",
+               ".azure", ".kube", ".docker", ".password-store", ".local/share/keyrings", "Library")
 PUBLIC_FIELDS = ("id", "status", "model", "workdir", "timeout_s", "task_preview", "submitted_at",
                  "started_at", "finished_at", "pid", "error", "final_response", "project", "root",
                  "queue_reason", "exit_code", "diff_stat", "tokens", "wall_s", "out_dir") + METADATA_FIELDS
@@ -217,13 +221,87 @@ def check_model(model) -> str | None:
     return None
 
 
-def _ps_field(pid: int, field: str) -> str:
-    try:
-        return subprocess.run(["ps", "-p", str(pid), "-o", f"{field}="], capture_output=True,
-                              text=True, timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+def _workdir_error(real: str) -> str | None:
+    if workdir_forbidden(real):
+        return "workdir_forbidden: workdir overlaps a protected job-state directory"
+    home = os.path.expanduser("~")
+    protected = [os.path.join(home, d) for d in DENIED_DIRS]
+    protected.extend(os.path.expanduser(os.environ[k]) for k in
+                     ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "GNUPGHOME",
+                      "AZURE_CONFIG_DIR", "DOCKER_CONFIG", "CLOUDSDK_CONFIG", "GH_CONFIG_DIR")
+                     if os.getenv(k))
+    # Case aliases can name the same directory on macOS.
+    folded = real.casefold()
+    for path in protected:
+        store = os.path.realpath(path).casefold()
+        if os.path.commonpath((folded, store)) in (folded, store):
+            return "workdir_forbidden: workdir overlaps a protected credential directory"
+    return None
 
+
+@contextmanager
+def _directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise PermissionError("unsafe dsh directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_artifact(run_dir, name, limit):
+    with (_directory(run_dir.parent) as runs, _directory(run_dir.name, runs) as run,
+          _directory("out", run) as out):
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=out)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fd)
+            # Detached launchers may publish a readable PID. Only the owner
+            # may write it. Results must also be unreadable by other users.
+            denied = 0o022 if name == "launcher.pid" else 0o077
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid()
+                    or st.st_mode & denied or st.st_size > limit):
+                raise ValueError("unsafe dsh artifact")
+            data = fh.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("oversized dsh artifact")
+            return data
+
+
+def _valid_result(res):
+    if not isinstance(res, dict) or res.get("status") not in ("ok", "failed", "error", "lost", "timeout", "cancelled"):
+        return False
+    for key, types in (("summary", (str,)), ("diff_stat", (str, dict, list)),
+                       ("tokens", (int, dict)), ("wall_s", (int, float)), ("rc", (int,))):
+        value = res.get(key)
+        if value is not None and type(value) not in types:
+            return False
+    try:
+        # Reject non-finite numbers in nested metrics as well as invalid text.
+        json.dumps(res, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _prune_run(jid):
+    # Never derive deletion targets from an external out_dir. A reviewer can
+    # place .keep in runs/<id> to retain the artifacts beyond history expiry.
+    if not re.fullmatch(r"dsh-[0-9a-f]{12}", jid):
+        return
+    try:
+        with _directory(state_dir() / "runs") as runs:
+            with _directory(jid, runs) as run:
+                try:
+                    os.stat(".keep", dir_fd=run, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    return
+            shutil.rmtree(jid, dir_fd=runs)
+    except OSError:
+        pass
 
 
 def _process_info(pid: int) -> tuple[str, bool] | None:
@@ -245,16 +323,6 @@ def _process_info(pid: int) -> tuple[str, bool] | None:
         return fields[19], fields[0] == "Z"
     except FileNotFoundError:
         return None
-
-
-def _killpg(pid: int | None, sig=signal.SIGTERM) -> None:
-    if not pid:
-        return
-    try:
-        if os.getpgid(pid) == pid:
-            os.killpg(pid, sig)
-    except OSError:
-        pass
 
 
 def _lost_error(rc: int | None, stderr: bytes | None) -> str:
@@ -344,22 +412,32 @@ class DshJobs:
 
     def save(self) -> bool:
         try:
-            fin = sorted((j for j in self.jobs.values() if j["status"] in TERMINAL),
+            fin = sorted((j for j in self.jobs.values() if j["status"] in TERMINAL
+                          and not self.rt.get(j["id"], {}).get("locks")),
                          key=lambda j: j.get("finished_at") or 0)
-            for j in fin[:-JOBS_KEEP]:
-                self.jobs.pop(j["id"], None)
-                self.rt.pop(j["id"], None)
+            expired = {j["id"] for j in fin[:-JOBS_KEEP]}
             for j in self.jobs.values():
                 j.update(metadata(j, truncate_words))
-            visible = (self.visible_job(j) for j in self.jobs.values())
+            visible = (self.visible_job(j) for j in self.jobs.values() if j["id"] not in expired)
             data = {"v": 1, "server": {"sid": self.sid, "pid": os.getpid(), "saved_at": time.time()},
                     "jobs": {j["id"]: {k: (truncate_words(j.get(k)) if k == "final_response" else j.get(k))
                                        for k in PUBLIC_FIELDS} for j in visible}}
+            for jid, rt in self.rt.items():
+                if rt.get("groups") and jid in data["jobs"]:
+                    data["jobs"][jid]["processes"] = {
+                        "groups": [[pid, info[0]] for pid, info in rt["groups"].items() if info],
+                        "launcher": rt.get("launcher_identity"),
+                    }
             path = self.state_file()
             snapshot = (path, data["jobs"])
             if snapshot != self.saved_snapshot or not os.path.exists(path):
                 write_json_atomic(path, data)
                 self.saved_snapshot = snapshot
+            # Preserve records for retry if the snapshot replacement failed.
+            for jid in expired:
+                self.jobs.pop(jid, None)
+                self.rt.pop(jid, None)
+                _prune_run(jid)
             for job in self.jobs.values():
                 job.pop("persist_error", None)
             return True
@@ -403,7 +481,7 @@ class DshJobs:
                     j = {k: rj.get(k) for k in PUBLIC_FIELDS}
                     j["id"] = jid
                     if j["status"] in ("queued", "running"):
-                        self.recover(j)
+                        self.recover(j, rj.get("processes"))
                     elif j["status"] not in TERMINAL:
                         continue
                     self.jobs[jid] = j
@@ -417,15 +495,36 @@ class DshJobs:
 
         return True
 
-    def recover(self, j: dict) -> None:
-        pid = j.get("pid")
-        j["finished_at"] = time.time()
-        j["status"] = "lost"
-        if pid and j.get("out_dir") and j["out_dir"] in _ps_field(int(pid), "command"):
-            _killpg(int(pid), signal.SIGKILL)
-            j["error"] = f"server restarted while the job ran; orphan launcher (pid {pid}) killed; result unknown"
-        else:
-            j["error"] = "server restarted/died while the job was queued or running; result unknown (check the workdir)"
+    def recover(self, j: dict, processes=None) -> None:
+        running = j["status"] == "running"
+        j.update(status="lost", finished_at=time.time(),
+                 error="server restarted/died while the job was queued or running; result unknown (check the workdir)")
+        if not running or not isinstance(processes, dict):
+            return
+        j["error"] += "; launcher teardown unconfirmed"
+        # Never signal a recycled PID or trust a command substring after restart.
+        groups = processes.get("groups")
+        if not isinstance(groups, list):
+            return
+        launcher = processes.get("launcher")
+        for identity in groups + ([] if launcher in groups else [launcher]):
+            if not isinstance(identity, list) or len(identity) != 2:
+                continue
+            pid, started = identity
+            if type(pid) is not int or not 1 < pid < 2**31 or pid == os.getpid():
+                continue
+            try:
+                if _process_info(pid) != (started, False):
+                    continue
+                pgid = os.getpgid(pid)
+                if pgid == os.getpgrp():
+                    continue
+                if identity in groups and pgid == pid:
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                continue
 
     def remote_views(self, ids: list[str]) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -499,13 +598,8 @@ class DshJobs:
         if not isinstance(wd, str) or not os.path.isdir(os.path.expanduser(wd)):
             return None, f"workdir no es un directorio existente: {wd!r}"
         real = os.path.realpath(os.path.expanduser(wd))
-        if workdir_forbidden(real):
-            return None, "workdir_forbidden: workdir overlaps a protected job-state directory"
-        home = os.path.expanduser("~")
-        for d in DENIED_DIRS:
-            p = os.path.join(home, d)
-            if real == p or real.startswith(p + os.sep):
-                return None, f"workdir dentro de {p} no permitido"
+        if error := _workdir_error(real):
+            return None, error
         plan = {"task": task, "model": t["model"], "timeout_s": timeout_s, "workdir": real}
         if "tag" in t:
             plan["tag"] = t["tag"]
@@ -618,8 +712,10 @@ class DshJobs:
             j = self.jobs[jid]
             try:
                 proc = rt.get("proc")
+                if j.get("out_dir"):
+                    self.capture_launcher(j, rt)
                 if ((proc is not None and getattr(proc, "returncode", None) is None) or self.launcher_alive(rt)
-                        or not j.get("out_dir") or self.run_processes(j, rt)):
+                        or rt.get("launcher_inspection_failed") or not j.get("out_dir") or self.run_processes(j, rt)):
                     pending = True
                     continue
             except (OSError, subprocess.SubprocessError):
@@ -690,14 +786,24 @@ class DshJobs:
         waiter_killed = False
         communication = None
         try:
-            await self.stagger()
+            if not rt.get("cancel_requested"):
+                await self.stagger()
+            if rt.get("cancel_requested"):
+                j.update(status="cancelled", error="cancelled before launch")
+                return
+            # A queued directory may have been replaced with a credential-store alias.
+            current = os.path.realpath(j["workdir"])
+            if current != j["workdir"] or _workdir_error(current):
+                j.update(status="failed", failure_kind="workdir_forbidden",
+                         error="workdir changed or became protected before launch")
+                return
             j["started_at"] = time.time()  # timeout counts from the real launch
             env = child_env()
             lock_fds = tuple(fh.fileno() for fh in rt["locks"] or [])
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True,
-                pass_fds=lock_fds)
+                pass_fds=lock_fds, umask=0o077)
             rt["proc"] = proc
             j["pid"] = proc.pid
             rt["groups"] = {proc.pid: _process_info(proc.pid)}
@@ -775,22 +881,27 @@ class DshJobs:
     def capture_launcher(self, j: dict, rt: dict) -> None:
         if rt.get("launcher_identity"):
             return
+        rt["launcher_inspection_failed"] = False
         try:
-            pid = int((pathlib.Path(j["out_dir"]) / "launcher.pid").read_text().strip())
-            if pid <= 1:
+            pid = int(_read_artifact(pathlib.Path(j["out_dir"]).parent, "launcher.pid", 32))
+            if not 1 < pid < 2**31:
                 return
             info = _process_info(pid)
-            rt["launcher_identity"] = (pid, info[0] if info else "exited")
             if info and not info[1]:
                 pgid = os.getpgid(pid)
                 rt.setdefault("groups", {})[pgid] = _process_info(pgid)
-        except (OSError, ValueError, KeyError):
+            rt["launcher_identity"] = (pid, info[0] if info else "exited")
+            self.save()
+        except (FileNotFoundError, ValueError, KeyError):
             pass
+        except OSError:
+            rt["launcher_inspection_failed"] = True
 
     def launcher_alive(self, rt: dict) -> bool:
         identity = rt.get("launcher_identity")
         if not identity:
-            return rt.get("proc") is not None and not rt.get("teardown_confirmed")
+            proc = rt.get("proc")
+            return proc is not None and getattr(proc, "returncode", None) is None and not rt.get("teardown_confirmed")
         pid, started = identity
         try:
             info = _process_info(pid)
@@ -910,7 +1021,8 @@ class DshJobs:
             deadline = time.monotonic() + TERM_WAIT_S + 1
             while self.run_processes(j, rt) and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
-            if not self.run_processes(j, rt) and (not rt.get("launcher_identity") or not self.launcher_alive(rt)):
+            if (not self.run_processes(j, rt) and not rt.get("launcher_inspection_failed")
+                    and (not rt.get("launcher_identity") or not self.launcher_alive(rt))):
                 rt["teardown_pending"] = False
                 rt["teardown_confirmed"] = True
         except (OSError, subprocess.SubprocessError):
@@ -937,14 +1049,14 @@ class DshJobs:
         j["exit_code"] = rc
         res = None
         try:
-            res = json.loads((run_dir / "out" / "result.json").read_text())
-        except (OSError, ValueError):
+            res = json.loads(_read_artifact(run_dir, "result.json", MAX_RESULT_BYTES))
+        except (OSError, ValueError, RecursionError):
             pass
-        if not isinstance(res, dict):
+        if not _valid_result(res):
             if force_status:
                 return
             j["status"] = "failed"
-            j["error"] = f"launcher salió con rc={rc} y sin result.json"
+            j["error"] = f"launcher salió con rc={rc} y sin result.json válido y privado"
             return
         j["final_response"] = res.get("summary") if isinstance(res.get("summary"), str) else None
         j["diff_stat"] = res.get("diff_stat") if isinstance(res.get("diff_stat"), (str, dict, list)) else None

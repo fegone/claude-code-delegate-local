@@ -29,7 +29,9 @@ def test_codex_fallback_uses_last_typed_message():
 
 
 def test_tagged_submit_watches_returned_ids():
-    assert delegate_state.watch_fields(["cx-a"], tag="same") == {"watch": "delegate-wait cx-a"}
+    assert delegate_state.watch_fields(["cx-a"], tag="same") == {
+        "watch": f"delegate-wait --timeout {delegate_state.WATCH_TIMEOUT_S} cx-a"
+    }
 
 
 def test_seen_job_can_expire(monkeypatch):
@@ -326,6 +328,7 @@ async def test_gemini_uses_private_temp_storage(tmp_path, monkeypatch):
 
     import gemini_jobs
 
+    monkeypatch.setenv(gemini_jobs.ALLOW_DANGER_ENV, "1")
     workdir = tmp_path / "checkout"
     workdir.mkdir()
     home = tmp_path / "agy-home"
@@ -351,7 +354,7 @@ async def test_gemini_uses_private_temp_storage(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gemini_jobs, "preflight", preflight)
     monkeypatch.setattr(gemini_jobs, "_run_agy_jailed", run)
-    assert (await gemini_jobs.run_agy("task", {"workdir": str(workdir), "timeout_s": 10}))["success"]
+    assert (await gemini_jobs.run_agy("task", {"allow_danger": True, "workdir": str(workdir), "timeout_s": 10}))["success"]
     assert not home.exists()
 
 

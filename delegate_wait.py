@@ -8,7 +8,10 @@ import os
 import sys
 import time
 
-from delegate_state import TERMINAL, provider_state_dir, remote_jobs, safe_text, safe_output, tag_lookback_seconds
+from delegate_state import (
+    TERMINAL, WATCH_GRACE_S, WATCH_TIMEOUT_S, provider_state_dir, remote_jobs,
+    safe_output, safe_text, tag_lookback_seconds,
+)
 
 UNKNOWN_GRACE_S = 30
 MISSING_SCANS = 3
@@ -46,13 +49,25 @@ def _seconds(value):
     return result
 
 
+def stale_after(job):
+    """Estimate when a running snapshot can no longer confirm progress."""
+    if job['status'] != 'running':
+        return None
+    timeout = job.get('timeout_s')
+    started = job.get('started_at', job.get('snapshot_saved_at'))
+    if not timeout or timeout < 0 or started is None:
+        return None
+    return started + timeout + WATCH_GRACE_S
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--all', action='store_true', dest='wait_all')
     parser.add_argument('--fail-fast', action='store_true', help='with --all, print the first failure and exit')
     parser.add_argument('--tag', help='discover jobs with this metadata tag')
     parser.add_argument('--expect', type=int, help='minimum number of tagged jobs to discover')
-    parser.add_argument('--timeout', type=_seconds)
+    parser.add_argument('--timeout', type=_seconds, default=WATCH_TIMEOUT_S,
+                        help='maximum watcher runtime in seconds (default: %(default)s)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='one JSON object per completion line')
     parser.add_argument('ids', nargs='*')
     args = parser.parse_args(argv)
@@ -76,9 +91,10 @@ def main(argv=None) -> int:
         interval = 5.0
     ids = list(dict.fromkeys(args.ids))
     started = time.monotonic()
+    wall_started = time.time()
     since = None
     if args.tag is not None:
-        since = time.time() - tag_lookback_seconds()
+        since = wall_started - tag_lookback_seconds()
     seen, done, missing, expired = set(), {}, {}, set()
 
     def emit(job):
@@ -92,6 +108,7 @@ def main(argv=None) -> int:
             if len(jobs) >= args.expect:
                 ids = list(jobs)
         elapsed = time.monotonic() - started
+        remaining = args.timeout - elapsed
         for jid in ids:
             if jid in done or jid in expired:
                 continue
@@ -104,27 +121,38 @@ def main(argv=None) -> int:
             else:
                 missing.pop(jid, None)
                 seen.add(jid)
-                if job['status'] in TERMINAL:
-                    if args.wait_all and args.fail_fast and job['status'] != 'done':
-                        emit(job)
-                        return 1
-                    done[jid] = job
-                    if not args.wait_all:
-                        emit(job)
+                deadline = stale_after(job)
+                if deadline is not None:
+                    until_stale = deadline - (wall_started + elapsed)
+                    if until_stale <= 0:
+                        job = dict(job, status='stale', snapshot_status='running',
+                                   error='completion unconfirmed after job deadline',
+                                   final_response=None)
+                    else:
+                        remaining = min(remaining, until_stale)
+                if job['status'] not in TERMINAL and job['status'] != 'stale':
+                    continue
+                if args.wait_all and args.fail_fast and job['status'] != 'done':
+                    emit(job)
+                    return 3 if job['status'] == 'stale' else 1
+                done[jid] = job
+                if not args.wait_all:
+                    emit(job)
         if ids and len(done) + len(expired) == len(ids):
             if args.wait_all:
                 for jid in ids:
                     if jid in done:
                         emit(done[jid])
+            if any(j['status'] == 'stale' for j in done.values()):
+                return 3
             return 2 if expired else int(any(j['status'] != 'done' for j in done.values()))
-        if args.timeout is not None and elapsed >= args.timeout:
+        if elapsed >= args.timeout:
+            print('delegate-wait deadline reached before all jobs were confirmed', file=sys.stderr)
             return 3
         if elapsed >= UNKNOWN_GRACE_S and not ids:
             return 2
         unknown = elapsed < UNKNOWN_GRACE_S and (not ids or any(j not in seen for j in ids))
-        delay = interval
-        if args.timeout is not None:
-            delay = min(delay, max(0, args.timeout - elapsed))
+        delay = min(interval, remaining)
         if unknown:
             delay = min(delay, max(0, UNKNOWN_GRACE_S - elapsed))
         time.sleep(delay)

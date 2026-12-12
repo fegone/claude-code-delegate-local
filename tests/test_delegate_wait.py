@@ -252,12 +252,13 @@ def test_tag_cli_usage(args):
 
 
 def test_watch_fields():
-    from delegate_state import watch_fields
+    from delegate_state import WATCH_TIMEOUT_S, watch_fields
 
-    assert watch_fields(['cx-a', 'gm-b c']) == {'watch': "delegate-wait cx-a 'gm-b c'"}
-    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': 'delegate-wait cx-a'}
+    command = f'delegate-wait --timeout {WATCH_TIMEOUT_S}'
+    assert watch_fields(['cx-a', 'gm-b c']) == {'watch': f"{command} cx-a 'gm-b c'"}
+    assert watch_fields(iter(['cx-a']), tag='batch') == {'watch': f'{command} cx-a'}
     assert watch_fields(['cx-a'], tag='batch name', expect=3) == {
-        'watch': 'delegate-wait cx-a'
+        'watch': f'{command} cx-a'
     }
 
 
