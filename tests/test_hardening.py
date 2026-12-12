@@ -645,38 +645,28 @@ if __name__ == "__main__":
     print("\nALL PASS (31/31)")
 
 
-# ── the nudge must not eat the deliverable ───────────────────────────────────
-def test_nudge_reply_does_not_overwrite_deliverable():
-    """A finished agent restating "I already delivered it" must not REPLACE the work.
-
-    Verified against production 2026-09-03: `_should_nudge` fires on every turn that
-    ends normally with text, so a completed dispatch always gets interrogated once.
-    The model answers with a meta-summary ("I delivered the 5-line report in my
-    previous message") and, because `final_text` was overwritten on every textual
-    turn, that summary became `final_response` — the report itself was dropped while
-    the run still reported success=True. Reproduced identically on qwen-3-8-max and
-    glm-coding-plan, so it degraded every model, not one.
-    """
+# ── the terminal turn must contain the deliverable ──────────────────────────
+def test_nudge_requests_and_returns_terminal_deliverable():
     _patch_agent()
     turns = []
 
-    async def deliver_then_restate(*a, **k):
+    async def deliver_then_revise(messages, *a, **k):
         turns.append(1)
         if len(turns) == 1:
             return {"content": [{"type": "text", "text": "THE REPORT: line1 line2 line3"}],
                     "stop_reason": "end_turn", "usage": {}}
-        return {"content": [{"type": "text", "text": "Task complete, I delivered it above."}],
+        assert "provide the complete final deliverable in this reply" in messages[-1]["content"]
+        return {"content": [{"type": "text", "text": "THE FINAL REPORT: line1 line2 line3 line4"}],
                 "stop_reason": "end_turn", "usage": {}}
 
-    server._call_backend = deliver_then_restate
+    server._call_backend = deliver_then_revise
     r = run_coro(server._delegate_one_impl("a", "t", model="m", max_turns=5))
     _restore_patches()
     assert r["nudges"] == 1, r
-    assert r["final_response"] == "THE REPORT: line1 line2 line3", r
-    # The verdict is not lost either — it moves to its own field instead of the deliverable's.
-    assert r["nudge_reply"] == "Task complete, I delivered it above.", r
+    assert r["final_response"] == "THE FINAL REPORT: line1 line2 line3 line4", r
+    assert r["nudge_reply"] == r["final_response"], r
     assert r["success"] is True, r
-    print("PASS nudge restatement kept out of final_response")
+    print("PASS nudge delivered final response")
 
 
 def test_nudge_that_resumes_work_still_updates_final_response():

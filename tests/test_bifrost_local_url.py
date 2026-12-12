@@ -24,10 +24,10 @@ def _startup(monkeypatch, local_url=None):
 
 
 @pytest.mark.parametrize("local_url", [None, "", "   "])
-def test_local_url_unset_uses_code_url(monkeypatch, local_url):
+def test_local_url_unset_refuses_local_dispatch(monkeypatch, local_url):
     mod = _startup(monkeypatch, local_url)
-    assert mod._gateway_for("ornith") == (
-        f"{CODE_URL}/litellm/v1/messages", "vk-local")
+    with pytest.raises(ValueError, match="DELEGATE_BIFROST_LOCAL_URL"):
+        mod._gateway_for("ornith")
 
 
 @pytest.mark.parametrize("model,base,key", [
