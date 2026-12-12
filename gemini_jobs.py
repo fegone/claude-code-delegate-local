@@ -129,7 +129,8 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
                   system_read: tuple[str, ...] | None = None, git_dirs: tuple[str, ...] = (),
                   agy_home: str | None = None, *, shell: bool = False, read_only: bool = False,
                   protected: tuple[str, ...] = (), agy_binary: str | None = None,
-                  protected_roots: tuple[str, ...] | None = None) -> str:
+                  protected_roots: tuple[str, ...] | None = None,
+                  secret_regexes: tuple[str, ...] = ()) -> str:
     """Seatbelt profile. Last matching rule wins, so each allow follows the deny it carves out.
     Reads: deny-by-default for the whole filesystem; only SYSTEM_READ_PATHS, the workdir, ~/.gemini and Keychains.
     Writes: allow-list only (workdir, temp dirs, agy state paths, a few /dev nodes).
@@ -209,6 +210,9 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
             L.append(f'(allow file-read* (subpath "{_sb_path(path)}"))')
     for private_root in private_roots:
         L.append(f'(deny file-read* (subpath "{_sb_path(private_root)}"))')
+    for pattern in secret_regexes:
+        # Secret file names (.env, keys): last rule wins, so this follows every read/write allow above.
+        L.append(f'(deny file-read* file-write* (regex #"{pattern}"))')
     if not shell and not delegate_policy.nested_allowed():
         # A checkout can provide MCP settings independently of the private HOME.
         for name in (".gemini", ".mcp.json"):

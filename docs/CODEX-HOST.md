@@ -139,6 +139,26 @@ Notes for use:
   are passed to the worker on the command line.
 - `submit_claude` accepts `timeout_s` up to 180 and `max_turns` up to 3.
 
+## Phase C pilot result (2026-12-12, Mac mini)
+
+Codex gets `local_backend_status` and `delegate_to_local_agent` on top of the phase A tools, and only the
+local lane of Bifrost (the Studio ingress and its key). Add these names to `env_vars`, and export them from
+the launcher rather than writing them to TOML: `DELEGATE_GATEWAY_FILE` (the delegate defaults to LiteLLM
+without it), `DELEGATE_BIFROST_URL` (required at startup even when only the local lane is used),
+`DELEGATE_BIFROST_LOCAL_URL`, `DELEGATE_BIFROST_VK_LOCAL`, `DELEGATE_BIFROST_API`, `DELEGATE_LOCAL_MODEL`
+and `DELEGATE_CONCURRENCY_LOCAL`. Leave `DELEGATE_BIFROST_VK_CODE` out: no external model is reachable then.
+
+| Check | Result |
+|---|---|
+| Code task to `ornith` | answered by the Studio model through Bifrost, value matched the file |
+| Read or `cat` a file outside the project | refused |
+| Read, `cat` or write `.env` inside the project | refused (`read_file`/`write_file` and the shell's Seatbelt profile) |
+
+Fixed during the pilot: the HTTP agent read `.env` inside its workdir and returned it to Codex. Secret file
+names (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and other SSH identities) are now refused by
+`read_file`/`write_file` and denied in the confined shell's profile. The Gemini profile is unchanged; check
+it before phase D.
+
 ## Pilot and rollback
 
 Close audit findings D-1 through D-5 before rollout. Verify each phase with
