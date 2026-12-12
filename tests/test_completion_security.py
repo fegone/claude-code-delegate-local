@@ -71,11 +71,11 @@ async def test_state_workdir_forbidden(tmp_path, monkeypatch, provider, backend,
         submitted = await server.submit_codex([dict(task='hi', workdir=wd)])
         assert submitted['jobs'][0]['failure_kind'] == 'workdir_forbidden'
     elif provider == 'gemini':
-        error, _ = g.validate('hi', wd, 'medium', 10)
+        error, _ = g.validate('hi', wd, 'medium', 10, allow_danger=True)
         assert error and error.get('failure_kind') == 'workdir_forbidden'
-        submitted = await g.JOBS.submit([dict(task='hi', workdir=wd)])
+        submitted = await g.JOBS.submit([dict(task='hi', workdir=wd, allow_danger=True)])
         assert submitted['jobs'][0]['failure_kind'] == 'workdir_forbidden'
-        assert (await g.JOBS.run_blocking('hi', wd, 'medium', 10))['failure_kind'] == 'workdir_forbidden'
+        assert (await g.JOBS.run_blocking('hi', wd, 'medium', 10, allow_danger=True))['failure_kind'] == 'workdir_forbidden'
     else:
         monkeypatch.setattr(d, 'check_model', lambda model: None)
         monkeypatch.setattr(d, 'disabled', lambda: None)
@@ -184,10 +184,12 @@ async def test_runner_exception_redacts_path(provider, fake, env, tmp_path, monk
         result = await d.JOBS.submit([dict(task='hi', model='local-x', workdir=str(workdir(tmp_path / 'work')))])
         view = await wait_status(d.JOBS, result['jobs'][0]['id'], {'failed'})
     else:
-        monkeypatch.setattr(g, 'validate', lambda *a: (None, dict(model='fake', family='gemini', effort='low', workdir=str(tmp_path), timeout_s=10)))
+        monkeypatch.setenv(g.ALLOW_DANGER_ENV, '1')
+        scratch = tmp_path / 'scratch'
+        scratch.mkdir()
         monkeypatch.setattr(g, 'agy_bin', lambda: '/fake/agy')
         monkeypatch.setattr(g, 'run_agy', broken)
-        result = await g.JOBS.submit([dict(task='hi')])
+        result = await g.JOBS.submit([dict(task='hi', workdir=str(scratch), allow_danger=True)])
         jid = result['jobs'][0]['id']
         await g.JOBS.rt[jid]['atask']
         view = g.JOBS.view(g.JOBS.jobs[jid])
