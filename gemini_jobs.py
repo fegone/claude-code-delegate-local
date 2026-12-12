@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import time
 import uuid
 from collections import deque
@@ -222,6 +223,13 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     if shell:
         L += ["(deny network*)", "(deny mach-lookup)", "(deny signal (target others))",
               '(deny process-exec (literal "/usr/bin/security"))']
+    # Security 2026-12-11 H1: credential stores stay closed even if the workdir allow above
+    # matched them (Seatbelt compares paths case-insensitively, so ~/.SSH == ~/.ssh). Last rule
+    # wins. ~/Library is skipped: Keychains must stay readable for agy's sign-in.
+    for name in DENIED_DIRS:
+        if name == "Library":
+            continue
+        L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(home, name))}"))')
     return "\n".join(L) + "\n"
 
 
@@ -541,9 +549,14 @@ def _scratch_allowed(real: str) -> bool:
     info = path.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o022:
         return False
+    # Security 2026-12-11 H1: APFS is case-insensitive and realpath() keeps the caller's case,
+    # so compare casefolded NFD strings (~/.SSH must match ~/.ssh).
+    def key(p):
+        return unicodedata.normalize("NFD", str(p)).casefold()
+    kpath = key(path)
     for name in DENIED_DIRS:
-        protected = (home / name).resolve()
-        if protected == path or protected in path.parents or path in protected.parents:
+        kstore = key((home / name).resolve())
+        if os.path.commonpath((kpath, kstore)) in (kpath, kstore):
             return False
     return True
 

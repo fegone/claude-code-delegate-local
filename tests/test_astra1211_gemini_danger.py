@@ -68,3 +68,24 @@ async def test_no_implicit_batch_or_blocking_opt_in(scratch):
     result = await g.JOBS.run_blocking("hello", str(scratch), "medium", 10)
     assert "allow_danger" in result["error"]
     assert not g.JOBS.jobs
+
+
+@pytest.mark.parametrize("alias", [".SSH", ".Codex", ".CONFIG/gh", ".Claude"])
+def test_reject_credential_store_case_alias(tmp_path, monkeypatch, alias):
+    monkeypatch.setenv(g.ALLOW_DANGER_ENV, "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    real = tmp_path / alias.split("/")[0].lower() / ("gh" if "/" in alias else "")
+    real.mkdir(parents=True, exist_ok=True)
+    if not (tmp_path / alias).exists():
+        pytest.skip("case-sensitive filesystem")
+    assert validate(tmp_path / alias, allow_danger=True)[0]["failure_kind"] == "workdir_forbidden"
+
+
+def test_profile_denies_credential_stores_last(tmp_path):
+    wd = tmp_path / "wd"
+    wd.mkdir()
+    profile = g.build_profile(str(wd), home=str(tmp_path))
+    tail = profile.strip().splitlines()[-len([d for d in g.DENIED_DIRS if d != "Library"]):]
+    for name in g.DENIED_DIRS:
+        if name != "Library":
+            assert any(f"/{name}" in line and line.startswith("(deny file-read* file-write*") for line in tail)
