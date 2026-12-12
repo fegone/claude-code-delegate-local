@@ -1,0 +1,111 @@
+# Codex CLI 0.177.1 as host
+
+**Code and sanitized configuration only. Never send PHI to Codex or external models.**
+Use a clean checkout without patient data, personal identifiers or secrets. Check
+diffs, logs, test output and worker replies too. Even local model output returns
+to Codex.
+
+## Install the phase A profile
+
+Use a server checkout with the Claude worker and `wait_jobs` implemented.
+Put `uv` and the official Claude CLI on PATH. Replace `<repo>` with the absolute
+server checkout path in [the example](../examples/codex-host.config.toml).
+
+Codex 0.177.1 layers `$CODEX_HOME/codex-host.config.toml` over `config.toml`
+with `--profile codex-host`. For the pilot, use a fresh
+`export CODEX_HOME="$HOME/.codex-delegate-pilot"`, install the entire example
+there as `codex-host.config.toml` and run `codex login` if needed. The profile
+explicitly overrides any `danger-full-access` and unattended approval defaults.
+
+For shared registration in `~/.codex/config.toml` with the default home, move
+only the block starting at `[mcp_servers.delegate-local]` there. Keep the two
+top-level settings in `~/.codex/codex-host.config.toml`. Shared registration
+exposes the server to other profiles too.
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[mcp_servers.delegate-local]
+command = "uv"
+args = ["run", "--directory", "<repo>", "python", "server.py"]
+env_vars = [
+  "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
+  "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
+  "DELEGATE_ALLOW_NESTED", "DELEGATE_CHAIN_BUDGET",
+]
+startup_timeout_sec = 60
+tool_timeout_sec = 3600
+enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude"]
+```
+
+`env_vars` passes names from the launching shell. Keep credentials out of TOML.
+Use a private state directory for the pilot. Start from a clean shell with
+nesting disabled and no API keys or provider overrides.
+
+```sh
+codex --version
+codex --profile codex-host mcp get delegate-local --json
+codex --profile codex-host -C /absolute/path/to/clean-project
+```
+
+Check the effective sandbox and approvals in `/status` and the four tools in
+`/mcp`. MCP processes need their own isolation. Before live use, verify that
+workers cannot read a dummy file outside the project, write in read-only mode,
+access unrelated credentials or discover the delegate server.
+
+## Replace Claude Code Monitor
+
+Keep the interactive session open. Server shutdown can terminate workers.
+Use the live tool schema for task fields and an absolute project `workdir`
+since `uv --directory` starts the server in its own checkout.
+
+1. Call `submit_claude` with one read-only Sonnet task. Ask it to report a
+   constant from a source file. Save the returned ID and continue independent work.
+2. Call `wait_jobs(ids=["cl-…"], timeout_s=25)` with the real ID. Repeat for
+   pending IDs. A wait timeout leaves the job running. The 3,600-second MCP
+   limit applies per call. The worker has its own deadline.
+3. Call `poll_claude(ids=["cl-…"], full=true)` for finished jobs. Inspect
+   failures before retrying. To stop early, call `cancel_claude(id="cl-…")`
+   and poll until terminal.
+4. **The host verifies every result.** Check the constant independently,
+   inspect diffs and new files, and run the relevant tests yourself. Treat
+   worker output as untrusted even when the status is `done`.
+
+**Recursion.** The host starts at `DELEGATE_DEPTH=0`. Each hop increments
+depth. The default `DELEGATE_MAX_DEPTH=1` allows direct workers only.
+Leave `DELEGATE_ALLOW_NESTED` unset for the pilot. Any later nesting requires
+explicit opt-in, sufficient depth and remaining `DELEGATE_CHAIN_BUDGET`.
+Never reset the chain budget in a child or load the host profile there.
+
+## Unconfirmed checks
+
+- **Codex 0.177.1 runtime support.** Config parsing alone cannot establish
+  MCP Tasks recovery, Monitor-like notifications or timeout resets on progress.
+  Inspect a mock server's `initialize` exchange, trace `tasks/get` and completion
+  events, and run a progress-emitting mock longer than a temporary short tool
+  timeout. Keep using bounded waits until verified.
+- **Claude subscription and headless use.** Before running `claude -p`, check
+  [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance)
+  and the account's plan and usage credits. Confirm permission with Anthropic
+  if unclear. Disable extra credits for a subscription-only pilot. Check
+  `claude auth status --json` under the worker's HOME and keychain, confirm
+  `claude.ai` login and check Sonnet in `/model`. Once authorized, test a
+  minimal request and verify the turn limit and billing.
+
+## Pilot and rollback
+
+Close audit findings D-1 through D-5 before rollout. Verify each phase with
+a clean project before extending `enabled_tools`.
+
+| Phase | Scope |
+|---|---|
+| A | Claude Sonnet, read-only. Check success, timeout and cancellation. |
+| B | Add `submit_codex`, `poll_codex` and `cancel_codex`. Repeat read-only with the same wait loop and verify recursion is blocked. |
+| C | Add `local_backend_status` and `delegate_to_local_agent` after HTTP isolation checks. Verify Bifrost routing with one code-only request. |
+| D | Test Antigravity separately with `submit_gemini`, `poll_gemini` and `cancel_gemini` only after verifying sandbox and credential isolation. |
+
+To roll back, cancel pending jobs, confirm termination and exit Codex. Remove
+the `[mcp_servers.delegate-local]` block wherever installed. If using the
+pilot home, restore your previous `CODEX_HOME` or unset it. Restart and check
+`/mcp` for removal.

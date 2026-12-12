@@ -15,6 +15,7 @@ License: MIT
 from __future__ import annotations
 
 from delegate_state import enforce_isolation, isolation_environment, IsolationViolation, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata as job_metadata, persist_failed, owner_alive, watch_fields, sanitize_metadata
+import delegate_policy
 import delegate_state
 
 import asyncio
@@ -933,17 +934,21 @@ CONTEXT_SCOPE_HINT = (
 async def _lifespan(_app):
     """Close the shared httpx client on server shutdown (was leaked before) and make sure
     no Codex job outlives the server."""
+    if delegate_policy.worker_mcp_disabled():
+        raise RuntimeError("delegate MCP is disabled in worker processes")
     try:
         _codex_install_shutdown_hooks()
         _codex_ensure_loaded()  # kill verified orphans from a dead predecessor right at start
     except Exception:  # noqa: BLE001 - never block server start
         logging.getLogger(__name__).exception("codex startup recovery failed")
     try:
+        _claude_jobs.JOBS.recover()
         yield
     finally:
         _codex_kill_all()
         _dsh_jobs.JOBS.kill_all()
         _gemini_jobs.JOBS.kill_all()
+        await _claude_jobs.JOBS.shutdown()
         global _http_client
         if _http_client is not None and not _http_client.is_closed:
             try:
@@ -1509,7 +1514,8 @@ async def _run_confined_shell(workdir, command, temp, timeout, default_timeout, 
             '_delegate_script=$1; shift; . "$_delegate_script"', "/bin/sh", script.name,
             cwd_fd=root_fd, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env={**_child_env(), **_gemini_jobs.git_env(), "HOME": temp, "TMPDIR": temp},
+            env=delegate_policy.child_env({**_child_env(), **_gemini_jobs.git_env(),
+                                           "HOME": temp, "TMPDIR": temp}),
         )
         return await _collect_shell_result(proc, timeout, default_timeout)
 
@@ -2897,7 +2903,11 @@ async def _dispatch_bounded(
     key: str | None = None,
     mode_tag: str | None = None,
 ) -> dict:
-    with ExitStack() as stack:
+    try:
+        chain_id = delegate_policy.reserve_jobs(1)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    with delegate_policy.chain_scope(chain_id), ExitStack() as stack:
         token = _shell_job.set({"stack": stack})
         try:
             async with asyncio.timeout(DISPATCH_TIMEOUT):
@@ -3033,6 +3043,11 @@ async def delegate_batch(
             Explicit model pins the alias. Omit for coding/general defaults and optional failover.
         full: Include telemetry and nudge replies and remove the 900-character response cap.
     """
+    try:
+        delegate_policy.check_submission()
+        chain_id = delegate_policy.current_chain_id()
+    except ValueError as e:
+        return {"success": False, "error": str(e), "batch_size": 0, "results": []}
     if not isinstance(tasks, list) or len(tasks) == 0:
         return {
             "success": False,
@@ -3122,9 +3137,10 @@ async def delegate_batch(
                 "agent_name": t.get("agent_name", "?"),
             }
 
-    pending: dict[asyncio.Task, int] = {
-        asyncio.create_task(_run_one_bounded(t, i)): i for i, t in enumerate(tasks)
-    }
+    with delegate_policy.chain_scope(chain_id):
+        pending: dict[asyncio.Task, int] = {
+            asyncio.create_task(_run_one_bounded(t, i)): i for i, t in enumerate(tasks)
+        }
     results_by_idx: dict[int, dict] = {}
     try:
         while pending:
@@ -3452,6 +3468,9 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
         "-o", out_file,
         "-c", 'forced_login_method="chatgpt"',
     ]
+    if not delegate_policy.nested_allowed():
+        cmd += ["--ignore-user-config", "--disable", "hooks", "--disable", "skill_mcp_dependency_install",
+                "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}']
     if sqlite_home:
         cmd += ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
     if effort:
@@ -3490,6 +3509,10 @@ async def delegate_to_codex(
         context_file: Relative UTF-8 file under workdir, up to 64 KiB.
         why: Required for effort above low (1–300 characters).
     """
+    try:
+        delegate_policy.check_submission()
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
     err, norm = await _validate_codex_request(task, workdir, model, effort, sandbox, why=why)
     if err:
         return err
@@ -3516,6 +3539,10 @@ async def delegate_to_codex(
         return {"success": False,
                 "error": f"sin slot de Codex libre tras {CODEX_LOCK_WAIT_S:.0f}s (límite compartido entre sesiones)"}
     try:
+        try:
+            chain_id = delegate_policy.reserve_jobs(1)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
         async with asyncio.timeout_at(deadline):
             if ctx:
                 try:
@@ -3523,10 +3550,11 @@ async def delegate_to_codex(
                 except Exception:
                     pass
             await _codex_stagger()
-            res = await _run_codex_job(
-                prompt, model, effort, workdir_abs, sandbox, max(0, deadline - asyncio.get_running_loop().time()),
-                pass_fds=tuple(h.fileno() for h in locks),
-            )
+            with delegate_policy.chain_scope(chain_id):
+                res = await _run_codex_job(
+                    prompt, model, effort, workdir_abs, sandbox, max(0, deadline - asyncio.get_running_loop().time()),
+                    pass_fds=tuple(h.fileno() for h in locks),
+                )
     except TimeoutError:
         return {"success": False, "error": "codex timeout"}
     except CodexLockError as e:
@@ -3806,7 +3834,7 @@ async def _run_codex_core(
     out_file = os.path.join(sqlite_home, "last-message.txt")
     cmd = _codex_cmd(model, workdir_abs, sandbox, out_file, "-", effort, sqlite_home)
     t0 = time.time()
-    child_env = _child_env(("CODEX_HOME",))
+    child_env = delegate_policy.child_env(_child_env(("CODEX_HOME",)), pathlib.Path(sqlite_home).name)
     child_env["CODEX_SQLITE_HOME"] = sqlite_home
     try:
         with tempfile.TemporaryFile(dir=sqlite_home) as prompt_stdin:
@@ -4817,7 +4845,8 @@ def _codex_start(jid: str, locks: list) -> None:
     j["started_at"] = j["last_activity"] = time.time()
     j["queue_reason"] = None
     rt["locks"] = locks
-    atask = asyncio.get_running_loop().create_task(_codex_runner(jid))
+    with delegate_policy.chain_scope(rt.get("chain_id") or delegate_policy.current_chain_id()):
+        atask = asyncio.get_running_loop().create_task(_codex_runner(jid))
     rt["atask"] = atask
     # Unconditional finalization: a task cancelled BEFORE its coroutine ran never reaches the
     # runner's `finally`, so the job would stay `running` holding its locks forever.
@@ -4955,6 +4984,11 @@ def _codex_apply_result(jid: str, j: dict, rt: dict, res: dict) -> None:
                 or time.monotonic() + delay >= rt.get("deadline", float("inf"))):
             j["status"] = "failed"
             j["error"] = f"codex throttled (429) tras {j.get('retry_count', 0)} reintentos: {err}"
+            return
+        try:
+            delegate_policy.reserve_jobs(1, chain_id=rt.get("chain_id"))
+        except ValueError as e:
+            j.update(status="failed", error=str(e), failure_kind="budget")
             return
         now = time.time()
         j["retry_count"] = int(j.get("retry_count") or 0) + 1
@@ -5121,6 +5155,10 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
     downgrade or refusal unless allow_over_quota=True. Never send PHI/PII.
     Done is not verification. See README for sandbox and context-file limits.
     """
+    try:
+        delegate_policy.check_submission()
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
     if not isinstance(tasks, list) or not tasks:
         return {"success": False, "error": "tasks debe ser una lista no vacía"}
     if not _codex_ensure_loaded():
@@ -5211,6 +5249,11 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
             "jobs": [next(e for e in errors if e["index"] == i) if i in bad else {"index": i}
                      for i in range(len(tasks))],
         }
+    try:
+        chain_id = delegate_policy.reserve_jobs(len(planned))
+    except ValueError as e:
+        _drop_reservations()
+        return {"success": False, "error": str(e)}
     # Phase 2: create + start. No awaits between creation and the end of the loop.
     jobs_out: list[dict] = []
     for p, locks in zip(planned, reserved):
@@ -5228,7 +5271,7 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
             "pid": None, "error": None, "final_response": None,
             "project": p["ident"][0], "root": p["ident"][1], "retry_count": 0,
         }
-        _codex_rt[jid] = {"task": p["task"], "proc": None, "atask": None, "locks": None,
+        _codex_rt[jid] = {"chain_id": chain_id, "task": p["task"], "proc": None, "atask": None, "locks": None,
                           "deadline": time.monotonic() + p["timeout_s"]}
         if locks is not None:
             _codex_start(jid, locks)
@@ -5468,6 +5511,16 @@ async def delegate_to_provider(
         max_turns=max_turns, model=model, max_tokens=max_tokens,
         url=provider_url, key=api_key, mode_tag=mode_tag, ctx=ctx,
     )
+
+
+import claude_jobs as _claude_jobs
+from delegate_wait_jobs import wait_jobs
+
+submit_claude = _claude_jobs.submit_claude
+poll_claude = _claude_jobs.poll_claude
+cancel_claude = _claude_jobs.cancel_claude
+for _tool in (submit_claude, poll_claude, cancel_claude, wait_jobs):
+    mcp.tool()(_tool)
 
 
 # ────────────────────────────────────────────────────────────────────────────────

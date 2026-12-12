@@ -1,0 +1,15 @@
+# Install as $CODEX_HOME/codex-host.config.toml and select --profile codex-host.
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[mcp_servers.delegate-local]
+command = "uv"
+args = ["run", "--directory", "<repo>", "python", "server.py"]
+env_vars = [
+  "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
+  "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
+  "DELEGATE_ALLOW_NESTED", "DELEGATE_CHAIN_BUDGET",
+]
+startup_timeout_sec = 60
+tool_timeout_sec = 3600
+enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude"]

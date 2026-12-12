@@ -2,6 +2,10 @@
 
 Complete reference for all environment variables and supported backend setups.
 
+## Codex CLI host
+
+See [Codex as host](CODEX-HOST.md) for the stdio profile, asynchronous jobs, verification and rollback.
+
 ## Environment variables
 
 | Variable | Default | Required | Description |
