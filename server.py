@@ -1095,7 +1095,8 @@ AGENT_TOOLS = [
 
 
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_HTTP_HOME_STORES = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", "Library")
+_HTTP_HOME_STORES = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".gemini", ".docker",
+                     ".kube", ".azure", ".password-store", "Library")
 
 
 def _http_absolute(path: str) -> pathlib.Path:
@@ -2607,7 +2608,11 @@ async def _delegate_one_impl(
         # JSON válido puede llegar antes del cierre del stream. Exigir un cierre
         # coherente con los bloques antes de ejecutar siquiera la primera llamada.
         expected_stop = "tool_use" if tool_uses else "end_turn"
-        if stop_reason != expected_stop:
+        # Security 2026-12-11 L2: some OpenAI-compatible servers (oMLX among them) finish a
+        # complete tool-call turn with finish_reason "stop". That turn is whole, so accept it;
+        # truncated turns (max_tokens, content_filter, unknown/missing) are still refused.
+        complete = stop_reason == expected_stop or (tool_uses and stop_reason == "end_turn")
+        if not complete:
             turn_error = f"incomplete turn: expected {expected_stop}, got {stop_reason}"
             if tool_uses:
                 turn_error += " (pending tools skipped)"

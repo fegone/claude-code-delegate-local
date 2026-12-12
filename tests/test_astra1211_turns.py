@@ -20,8 +20,39 @@ def execute(monkeypatch):
     return mock
 
 
+def test_complete_tool_turn_with_stop_finish_runs_the_tool(monkeypatch, tmp_path, execute):
+    """oMLX ends a whole tool-call turn with finish_reason "stop" (Security L2)."""
+    turns = iter(["stop", None])
+
+    class Stream:
+        def __init__(self, finish):
+            self.finish = finish
+
+        async def aiter_lines(self):
+            if self.finish is None:
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": "done"}}]})
+                yield ""
+                yield "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                yield ""
+                return
+            call = {"index": 0, "id": "w", "type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "x", "content": "data"})}}
+            yield "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]})
+            yield ""
+            yield "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": self.finish}]})
+            yield ""
+
+    async def backend(*args, **kwargs):
+        raw = await server._consume_openai_stream(Stream(next(turns)))
+        return server._openai_to_anthropic_response(raw)
+
+    monkeypatch.setattr(server, "_call_backend", backend)
+    asyncio.run(server._delegate_one_impl("coder", "task", str(tmp_path), 3, "m"))
+    execute.assert_called_once()
+
+
 @pytest.mark.parametrize("finish", [
-    None, "length", "max_tokens", "content_filter", "filtered", "unexpected", "tool_use", "stop",
+    None, "length", "max_tokens", "content_filter", "filtered", "unexpected", "tool_use",
 ])
 def test_partial_stream_never_executes_pending_tools(monkeypatch, tmp_path, execute, finish):
     class Stream:
