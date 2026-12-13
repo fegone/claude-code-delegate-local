@@ -390,7 +390,7 @@ async def test_home_and_root_workdir_refused(env):
 
 
 @pytest.mark.parametrize(("used", "override", "expected"), [
-    (66, False, "high"), (70, False, "high"), (71, False, "low"), (71, True, "high"),
+    (66, False, "high"), (70, False, "low"), (71, False, "low"), (71, True, "high"),
 ])
 async def test_codex_quota_downgrades_both_entry_points(env, monkeypatch, used, override, expected):
     _write_session(server.CODEX_SESSIONS_DIR, used)
