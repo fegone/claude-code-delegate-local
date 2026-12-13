@@ -3507,6 +3507,9 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
                 "--disable", "apps", "--disable", "plugins",
                 "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}',
                 "-c", 'mcp_servers.delegate-local={command="/usr/bin/false",enabled=false}']
+    # Workers never spawn native Codex subagents (measured 2026-12: 536 child sessions = 37% of exec tokens).
+    # Always on, nested or not: the depth/budget controls only cover MCP submissions, not native multi-agent.
+    cmd += ["-c", "agents.enabled=false", "--disable", "multi_agent_v2", "--disable", "multi_agent"]
     if sqlite_home:
         cmd += ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
     if effort:
