@@ -21,6 +21,9 @@ def iso(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "CODEX_ALLOW_XHIGH", False)
     monkeypatch.setattr(server, "CODEX_MEDIUP_PER_HOUR", 20)
     monkeypatch.delenv("DELEGATE_ALLOWED_ROOT", raising=False)
+    # The chain budget (64 per server process) is shared by the whole test run: isolate it.
+    monkeypatch.setenv("DELEGATE_CHAIN_STATE_DIR", str(tmp_path / "chains"))
+    monkeypatch.setenv("DELEGATE_CHAIN_BUDGET", "1000")
 
     async def version():
         return (0, 177, 1)
@@ -32,7 +35,14 @@ def iso(tmp_path, monkeypatch):
     server._codex_loaded = False
     server._codex_ticker = None
     (tmp_path / "work").mkdir()
-    return tmp_path
+    yield tmp_path
+    for j in list(server._codex_jobs.values()):
+        server._codex_killpg(j.get("pid"))
+    server._codex_jobs.clear()
+    server._codex_rt.clear()
+    server._codex_queue = deque()
+    server._codex_loaded = False
+    server._codex_ticker = None
 
 
 def _quota(monkeypatch, pct):
@@ -265,3 +275,12 @@ def test_mediup_cap_is_clamped_to_1000(monkeypatch):
     out = subprocess.run([sys.executable, "-c", "import server; print(server.CODEX_MEDIUP_PER_HOUR)"],
                          cwd=root, capture_output=True, text=True, timeout=120)
     assert out.stdout.strip().splitlines()[-1] == "1000", out.stderr[-500:]
+
+
+def test_corruption_marker_expires_after_an_hour(monkeypatch):
+    _quota(monkeypatch, 5)
+    _shared_path().write_text("{not json")
+    assert server._codex_launch_policy("medium", False, "j")[0] == "low"
+    old = time.time() - 3601
+    server._codex_shared_update(lambda st: st.__setitem__("mediup", [old] * 1000))
+    assert server._codex_launch_policy("medium", False, "k")[0] == "medium"
