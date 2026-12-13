@@ -63,19 +63,23 @@ def test_relative_or_missing_root_fails_closed(tmp_path, monkeypatch):
 
 
 def test_danger_full_access_refused_with_root_even_if_opted_in(tmp_path, monkeypatch):
-    monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", str(tmp_path))
+    work = tmp_path / "work"  # pytest's tmp_path itself overlaps the session's job-state dir
+    work.mkdir()
+    monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", str(work))
     monkeypatch.setattr(server, "CODEX_ALLOW_DANGER", True)
-    err = _validate(tmp_path, "danger-full-access")
+    err = _validate(work, "danger-full-access")
     assert err and err["failure_kind"] == "sandbox_forbidden"
 
 
 def test_without_root_behaviour_is_unchanged(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
     monkeypatch.delenv("DELEGATE_ALLOWED_ROOT", raising=False)
     monkeypatch.setattr(server, "CODEX_ALLOW_DANGER", False)
-    assert _validate(tmp_path) is None
-    assert "danger-full-access" in _validate(tmp_path, "danger-full-access")["error"]
+    assert _validate(work) is None
+    assert "danger-full-access" in _validate(work, "danger-full-access")["error"]
     monkeypatch.setattr(server, "CODEX_ALLOW_DANGER", True)
-    assert _validate(tmp_path, "danger-full-access") is None
+    assert _validate(work, "danger-full-access") is None
 
 
 def test_worker_command_disables_connectors_and_user_config(monkeypatch):
