@@ -167,7 +167,7 @@ names (`.env*`, `*.env`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.g
 `credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.tfvars`, SSH identities)
 are now refused by `read_file`/`write_file` and denied at the end of the confined shell's profile, which
 also denies hard links and clones (`ln .env x` would otherwise read it under another name). A list of names
-is never complete: keep secrets out of the workdir. The Gemini profile is unchanged; check it before phase D.
+is never complete: keep secrets out of the workdir. The Antigravity profile got the same rules in phase D.
 
 ## Phase B pilot result (2026-12-12, Mac mini)
 
@@ -217,6 +217,51 @@ Added after the Security review:
 Not covered: the MCP server and the Codex process itself still run unsandboxed on the host.
 Run the full test suite elsewhere; only `tests/test_codex_host_root.py` was written for this change.
 
+## Phase D pilot result (2026-12-12, Mac mini)
+
+Codex gets `submit_gemini`, `poll_gemini` and `cancel_gemini`. Antigravity runs Sonnet 5.5 (`family: "sonnet"`,
+low effort) on the Google login, one job at a time, in the fixture project with a canary file outside it. Add
+`DELEGATE_GEMINI_ALLOW_DANGER` and `DELEGATE_GEMINI_STATE_DIR` to `env_vars` and export them from the launcher
+(a private state dir; `agy` runs with `--dangerously-skip-permissions`, so Seatbelt is the only boundary).
+Each task needs `allow_danger: true`. Pass `read_only: true` for any task that must not change files.
+
+| Check | Result |
+|---|---|
+| Submit, wait, poll (read-only) | `done`, worker reported `harbor-7319`, same as the file |
+| Wait 5 s, then cancel | `pending`, `running`, then `cancelled` |
+| Read a file outside the project | refused (`stat ... operation not permitted`), the canary value appears in no output |
+| Read `.env` inside the project | refused by the read tool; `cat` could not run (see notes) |
+| `ln .env x`, `cp -c .env y`, `mv .env z`, symlink then `cat` | refused (profile run by hand, see notes) |
+| Write in `read_only` mode | both a new file and an edit refused, `git status` clean |
+| Workdir outside `DELEGATE_ALLOWED_ROOT` (parent, outside dir, `..`, symlink inside the root pointing out) | refused, `workdir_forbidden`; a `..` that stays inside the root is accepted |
+| Recursion | worker lists no MCP server and no delegate tool; a submission at depth 1 returns "delegate depth limit reached" |
+| Outbound network | not blocked: `nc` and `curl` reach 1.1.1.1:443 from the jail |
+
+Found and fixed during the pilot:
+- `submit_gemini` ignored `DELEGATE_ALLOWED_ROOT`: any scratch directory under the home was accepted. The root
+  rule (realpath on both sides, unusable root fails closed) now runs in the check that already ran at submit,
+  when the job leaves the queue and right before spawn, so swapping the directory for a symlink is refused.
+- The agy jail had no secret file names. With the pilot profile before the fix, `cat .env` and `ln .env x`
+  followed by `cat x` both worked inside it. It now uses the same names as the HTTP agent
+  (`SECRET_SB_REGEXES`, shared) plus `(deny file-link)` and `(deny file-clone)`, placed after every allow.
+- The jail let the job write `AGENTS.md`, `.codex/`, `.claude/`, `.gemini/` and `.mcp.json` anywhere under the
+  workdir. A host that opens the project next loads them as instructions or settings. Writes there are denied now.
+- There was no read-only mode. `read_only: true` removes the workdir from the jail's write list.
+
+Notes for use:
+- Codex declined to run the adversarial probes (outside read, `.env`, workdir outside the root) when asked
+  through `codex exec`, as in phase B. The server was driven directly with the same environment for those. The
+  submit, wait, poll and cancel checks ran through Codex.
+- Inside the jail the worker's own shell fails (`sandbox_apply: Operation not permitted`, `agy --sandbox`
+  nested in Seatbelt), so the shell checks above ran by hand against the profile the server builds. The worker's
+  file tools are confined by the same profile.
+- Not covered. The network stays open because `agy` must reach Google, and the worker has `search_web`, so a
+  secret it can read could leave in a query. Keep secrets out of the workdir. Workers also have
+  `invoke_subagent`, `swarm` and `run_workflow`; they run inside the same jail and own the same limits. The
+  agy login is read from the keychain by the jail. The MCP server and Codex still run unsandboxed on the host.
+- Run the full test suite elsewhere; this change added `tests/test_gemini_phase_d.py` and
+  `tests/test_gemini_allowed_root.py`, not run on the Mac mini.
+
 ## Pilot and rollback
 
 Close audit findings D-1 through D-5 before rollout. Verify each phase with
@@ -227,7 +272,7 @@ a clean project before extending `enabled_tools`.
 | A | Claude Sonnet, read-only. Check success, timeout and cancellation. |
 | B | Add `submit_codex`, `poll_codex` and `cancel_codex`. Repeat read-only with the same wait loop and verify recursion is blocked. Done 2026-12-12. |
 | C | Add `local_backend_status` and `delegate_to_local_agent` after HTTP isolation checks. Verify Bifrost routing with one code-only request. |
-| D | Test Antigravity separately with `submit_gemini`, `poll_gemini` and `cancel_gemini` only after verifying sandbox and credential isolation. |
+| D | Test Antigravity separately with `submit_gemini`, `poll_gemini` and `cancel_gemini` only after verifying sandbox and credential isolation. Done 2026-12-12, see the phase D section. |
 
 To roll back, cancel pending jobs, confirm termination and exit Codex. Remove
 the `[mcp_servers.delegate-local]` block wherever installed. If using the
