@@ -3484,6 +3484,15 @@ async def _codex_version_error(model: str) -> str | None:
 CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 
 
+CODEX_HOST_PROFILE = "delegate-host"
+
+
+def _codex_host_filesystem(sandbox: str) -> str:
+    """Inline TOML for the host permission profile: the workdir only, plus a minimal platform read set."""
+    access = "write" if sandbox == "workspace-write" else "read"
+    return '{":minimal"="read", ":project_roots"={"."="%s"}}' % access
+
+
 def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
                task: str, effort: str = "", sqlite_home: str = "") -> list[str]:
     """Build the `codex exec` argv. The task is always last, after the "--" terminator.
@@ -3494,18 +3503,26 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
     - --json: JSONL events on stdout, so the session/thread id can be recorded."""
     if effort not in CODEX_EFFORTS:
         raise ValueError(f"effort inválido: {effort!r}")
+    # Host profile (DELEGATE_ALLOWED_ROOT set): the stock "read-only" sandbox can still READ the whole
+    # disk, so use a permission profile that reads and writes only inside the workdir (plus the
+    # platform minimum a shell needs). Measured 2026-12-12: reads outside the workdir fail.
+    confined = os.getenv("DELEGATE_ALLOWED_ROOT") is not None and sandbox in ("read-only", "workspace-write")
     cmd = [
         CODEX_BIN, "exec",
         "-m", model,
         "-C", workdir_abs,
-        "-s", sandbox,
+        *(["-c", f'default_permissions="{CODEX_HOST_PROFILE}"',
+           "-c", f"permissions.{CODEX_HOST_PROFILE}.filesystem={_codex_host_filesystem(sandbox)}"]
+          if confined else ["-s", sandbox]),
         "--skip-git-repo-check",
         "--json",
         "-o", out_file,
         "-c", 'forced_login_method="chatgpt"',
     ]
     if not delegate_policy.nested_allowed():
+        # "apps" and "plugins" would load the ChatGPT account's connectors (GitHub, finance, ...) into the worker.
         cmd += ["--ignore-user-config", "--disable", "hooks", "--disable", "skill_mcp_dependency_install",
+                "--disable", "apps", "--disable", "plugins",
                 "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}']
     if sqlite_home:
         cmd += ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]

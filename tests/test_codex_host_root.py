@@ -76,3 +76,30 @@ def test_without_root_behaviour_is_unchanged(tmp_path, monkeypatch):
     assert "danger-full-access" in _validate(tmp_path, "danger-full-access")["error"]
     monkeypatch.setattr(server, "CODEX_ALLOW_DANGER", True)
     assert _validate(tmp_path, "danger-full-access") is None
+
+
+def test_worker_command_disables_connectors_and_user_config(monkeypatch):
+    monkeypatch.delenv("DELEGATE_ALLOW_NESTED", raising=False)
+    cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
+    assert "--ignore-user-config" in cmd
+    for feature in ("apps", "plugins", "hooks"):
+        assert cmd[cmd.index(feature) - 1] == "--disable"
+    assert 'forced_login_method="chatgpt"' in cmd
+
+
+def test_host_command_uses_confined_permission_profile(monkeypatch):
+    monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", "/tmp/root")
+    monkeypatch.delenv("DELEGATE_ALLOW_NESTED", raising=False)
+    ro = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
+    assert "-s" not in ro
+    assert 'default_permissions="delegate-host"' in ro
+    assert 'permissions.delegate-host.filesystem={":minimal"="read", ":project_roots"={"."="read"}}' in ro
+    rw = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "workspace-write", "/tmp/o", "-", "low", "/tmp/s")
+    assert '{"."="write"}' in " ".join(rw)
+
+
+def test_without_root_the_stock_sandbox_flag_is_kept(monkeypatch):
+    monkeypatch.delenv("DELEGATE_ALLOWED_ROOT", raising=False)
+    cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
+    assert cmd[cmd.index("-s") + 1] == "read-only"
+    assert not any("default_permissions" in c for c in cmd)
