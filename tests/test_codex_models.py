@@ -108,3 +108,16 @@ def test_codex_cmd_rejects_unknown_effort():
     import pytest
     with pytest.raises(ValueError):
         server._codex_cmd("gpt-6-luna", "/tmp", "read-only", "/tmp/o.txt", "x", effort='low" ; x="1')
+
+
+def test_codex_cmd_disables_native_subagents_nested_and_not(monkeypatch):
+    import delegate_policy
+    for nested in (True, False):
+        monkeypatch.setattr(delegate_policy, "nested_allowed", lambda n=nested: n)
+        cmd = server._codex_cmd("gpt-6.2-sol", "/w", "read-only", "/o", "hi", effort="low")
+        end = cmd.index("--")
+        head = cmd[:end]
+        assert any(head[i] == "-c" and head[i + 1] == "agents.enabled=false" for i in range(len(head) - 1))
+        for feat in ("multi_agent_v2", "multi_agent"):
+            assert any(head[i] == "--disable" and head[i + 1] == feat for i in range(len(head) - 1))
+        assert cmd[-1] == "hi"
