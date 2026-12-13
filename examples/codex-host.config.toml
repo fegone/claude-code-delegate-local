@@ -1,7 +1,10 @@
 # Install as $CODEX_HOME/codex-host.config.toml and select --profile codex-host.
-sandbox_mode = "workspace-write"
 approval_policy = "on-request"
+# Permission profile instead of sandbox_mode: the stock workspace-write sandbox can read the whole disk.
+default_permissions = "delegate-host"
 
+[permissions.delegate-host]
+filesystem = { ":minimal" = "read", ":project_roots" = { "." = "write" } }
 [mcp_servers.delegate-local]
 command = "uv"
 args = ["run", "--directory", "<repo>", "python", "server.py"]

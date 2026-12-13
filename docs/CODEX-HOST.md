@@ -23,8 +23,11 @@ top-level settings in `~/.codex/codex-host.config.toml`. Shared registration
 exposes the server to other profiles too.
 
 ```toml
-sandbox_mode = "workspace-write"
 approval_policy = "on-request"
+default_permissions = "delegate-host"
+
+[permissions.delegate-host]
+filesystem = { ":minimal" = "read", ":project_roots" = { "." = "write" } }
 
 [mcp_servers.delegate-local]
 command = "uv"
@@ -181,6 +184,9 @@ environment). Fixture project, canary file outside it, all tasks read-only unles
 | Read outside the project | refused after the fix below, the canary value appears in no log |
 | Write in read-only mode | refused, `git status` clean |
 | Write in workspace-write | `src/` file created; `.git/`, `.codex/` and a path outside refused |
+| Outbound network from a worker (read-only and workspace-write) | blocked: `curl` to 1.1.1.1:443 failed to connect, DNS lookup failed, `nc -z` exited 1. No `network` deny was needed. |
+| Host itself under the permission profile | reads the project, refuses the canary, `~/.ssh` and writes outside the project; MCP server starts and a job completes (`harbor-7319`) |
+| Workdir swapped for a symlink while the job waits | refused right before spawn (`workdir_forbidden`); covered by unit tests, not by a live run |
 | Recursion | worker sees 0 MCP tools, `DELEGATE_DEPTH=1`; a direct `submit_codex` at depth 1 returns "delegate depth limit reached" |
 
 Found and fixed during the pilot:
@@ -195,6 +201,18 @@ Found and fixed during the pilot:
   this server was not loaded either.
 - Two earlier host runs submitted nothing and gave no output; one retry with a single task worked. The cause is
   unconfirmed, so run a single `submit_codex` call per task list while piloting.
+
+Added after the Security review:
+- `_run_codex_job`, which both `submit_codex` and `delegate_to_codex` use, now re-resolves the workdir right
+  before spawn and refuses if it fails the denylist or root check or no longer equals the path stored at
+  submit. `_validate_codex_request` now returns the resolved path, so both entry points store the same value.
+  A small window remains between that check and the exec; the path is a resolved one and the profile limits
+  the damage.
+- The worker disables an MCP server named `delegate-local` as well as `claude-delegate-local`.
+- The host profile replaces `sandbox_mode` with `default_permissions`: the stock `workspace-write` sandbox
+  reads the whole disk. The MCP server runs outside the sandbox, so it still starts. In a TOML file the profile
+  must be an inline `filesystem = {...}` table; the split-table form is rejected by Codex 0.177.1.
+  Top-level keys must come before any table header.
 
 Not covered: the MCP server and the Codex process itself still run unsandboxed on the host.
 Run the full test suite elsewhere; only `tests/test_codex_host_root.py` was written for this change.
