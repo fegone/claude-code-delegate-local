@@ -128,6 +128,8 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_CODEX_MAX_CONCURRENT`, `DELEGATE_CODEX_MAX_PER_PROJECT`, `DELEGATE_CODEX_MAX_QUEUE` | 8 / 6 / 32 | Global, per-project, and waiting-job limits. |
 | `DELEGATE_CODEX_STAGGER_S`, `DELEGATE_CODEX_LOCK_WAIT_S` | 2.5 / 600 | Launch spacing and blocking tool lock wait in seconds. |
 | `DELEGATE_CODEX_QUOTA_WARN`, `DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT`, `DELEGATE_CODEX_QUOTA_REFUSE_PCT` | 65 / 70 / unset | Weekly usage thresholds for warnings, lowering effort, and refusing new requests. |
+| `DELEGATE_CODEX_ALLOW_XHIGH` | 0 | `xhigh` and `max` need this set to 1 (plus `why`); otherwise the job runs at `high` and carries a warning. |
+| `DELEGATE_CODEX_MEDIUP_PER_HOUR` | 20 | Account-wide hourly budget (shared by all delegate servers) for jobs at `medium` or above; over budget a job runs at `low` with a warning. Negative = unlimited. |
 | `DELEGATE_CODEX_ALLOW_DANGER`, `DELEGATE_CODEX_STDOUT_CAP` | 0 / 512 KiB | Opt in to `danger-full-access` and set the stdout buffer limit. |
 | `DELEGATE_AGY_BIN` | Unset | Optional path to the Antigravity CLI. |
 | `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Required opt-in for Antigravity, and its own `--sandbox` flag (default on, which breaks agy's shell). `0` makes the shell work but lets the worker read keychain items through `/usr/bin/security`; see docs/CODEX-HOST.md. The outer jail is always active. |
@@ -202,7 +204,7 @@ Codex and dsh use shared global and per-project limits, with one concurrent job 
 
 Both Codex tools require a nonblank `why` of 1 to 300 characters when the normalized effort differs from `low`. Supported values are `low`, `medium`, `high`, `xhigh`, and `max`. An empty effort leaves effort selection to the CLI and also requires `why`.
 
-When weekly usage is available from local session logs, usage above 65% adds a warning. Above 70%, effort other than `low` is reduced to `low`. Requests are refused only if the optional `DELEGATE_CODEX_QUOTA_REFUSE_PCT` threshold is exceeded. `allow_over_quota=True` bypasses downgrade and refusal while retaining the usage warning.
+When weekly usage is available from local session logs, usage above 65% adds a warning. At 70% or more, effort other than `low` is reduced to `low`, and the check runs again right before each job launches. When no usage data is available the quota counts as unknown: effort above `low` is reduced to `low` unless `allow_over_quota=True`. Requests are refused only if the optional `DELEGATE_CODEX_QUOTA_REFUSE_PCT` threshold is exceeded. `allow_over_quota=True` bypasses downgrade and refusal while retaining the usage warning.
 
 ## 3-tier agent lookup
 
@@ -241,3 +243,10 @@ See the [contribution guide](CONTRIBUTING.md) for bugs, ideas, and pull requests
 ## License
 
 [MIT](LICENSE)
+
+### Codex effort guards
+
+- Blank `effort` means `low` (Codex never picks its own).
+- `why` (1-300 characters) is required for any effort above `low` and for every Astra model, even at `low`.
+- `xhigh`/`max` are lowered to `high` with a warning unless `DELEGATE_CODEX_ALLOW_XHIGH=1`.
+- Jobs at `medium` or above draw from a shared hourly budget (`DELEGATE_CODEX_MEDIUP_PER_HOUR`); when it is spent they run at `low` with a warning. Warnings appear in the submit/direct result and as `policy_warning` on the job.

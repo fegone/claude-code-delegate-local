@@ -3466,6 +3466,10 @@ async def _codex_version_error(model: str) -> str | None:
 CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 
 
+def _codex_is_astra(model: str) -> bool:
+    return isinstance(model, str) and "astra" in model.lower()
+
+
 CODEX_HOST_PROFILE = "delegate-host"
 
 
@@ -3546,7 +3550,7 @@ async def delegate_to_codex(
         allow_over_quota: Bypass quota downgrade or refusal.
         preset: Use 'none' to omit the sockets instruction.
         context_file: Relative UTF-8 file under workdir, up to 64 KiB.
-        why: Required for effort above low (1–300 characters).
+        why: Required for effort above low and for any astra model (1–300 characters).
     """
     try:
         delegate_policy.check_submission()
@@ -3566,6 +3570,9 @@ async def delegate_to_codex(
     if downgrade and effort != "low":
         warning = _codex_downgrade_warning(warning, f"delegate_to_codex ({task.strip()[:80]})", effort)
         effort = "low"
+    effort, xw = _codex_xhigh_policy(effort, f"delegate_to_codex ({task.strip()[:80]})")
+    if xw:
+        warning = f"{warning}; {xw}" if warning else xw
     deadline = asyncio.get_running_loop().time() + timeout_s
     try:
         async with asyncio.timeout_at(deadline):
@@ -3588,6 +3595,10 @@ async def delegate_to_codex(
                     await ctx.report_progress(progress=0, total=1, message=f"codex {model} corriendo…")
                 except Exception:
                     pass
+            effort, lw = _codex_launch_policy(effort, allow_over_quota, f"delegate_to_codex ({task.strip()[:80]})")
+            for w in lw:
+                if not warning or w not in warning:
+                    warning = f"{warning}; {w}" if warning else w
             await _codex_stagger()
             with delegate_policy.chain_scope(chain_id):
                 res = await _run_codex_job(
@@ -3729,7 +3740,7 @@ async def _validate_codex_request(
                       ("effort", effort), ("sandbox", sandbox)):
         if not isinstance(val, str):
             return {"success": False, "error": f"{name} debe ser texto"}, norm
-    effort = (effort or "").strip().lower()
+    effort = (effort or "").strip().lower() or "low"  # blank never leaves the choice to Codex
     if effort not in CODEX_EFFORTS:
         return {
             "success": False,
@@ -3768,11 +3779,12 @@ async def _validate_codex_request(
     ver_err = await _codex_version_error(model)
     if ver_err:
         return {"success": False, "error": ver_err}, norm
-    if ((why is not None or effort != "low")
+    if ((why is not None or effort != "low" or _codex_is_astra(model))
             and (not isinstance(why, str) or not why.strip() or len(why) > 300)):
         return {
             "success": False,
-            "error": "effort medium y cualquier effort distinto de low requieren 'why' (1..300 caracteres)",
+            "error": ("effort medium y cualquier effort distinto de low, y cualquier modelo astra "
+                      "(incluso en low), requieren 'why' (1..300 caracteres)"),
         }, norm
     return None, norm
 
@@ -4118,6 +4130,9 @@ CODEX_SESSIONS_DIR = enforce_isolation(os.getenv("DELEGATE_CODEX_SESSIONS_DIR") 
 CODEX_QUOTA_WARN = float(os.getenv("DELEGATE_CODEX_QUOTA_WARN", "65"))
 CODEX_QUOTA_DOWNGRADE = float(os.getenv("DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT", "70"))
 CODEX_MAX_PER_PROJECT = int(os.getenv("DELEGATE_CODEX_MAX_PER_PROJECT", "6"))  # project = git common dir
+# Token-spend guards (measured 2026-12: medium = 2x tokens/session vs low, xhigh/max = 3-5x).
+CODEX_ALLOW_XHIGH = os.getenv("DELEGATE_CODEX_ALLOW_XHIGH", "0").lower() in ("1", "true", "yes")
+CODEX_MEDIUP_PER_HOUR = int(os.getenv("DELEGATE_CODEX_MEDIUP_PER_HOUR", "20"))  # < 0 = unlimited
 CODEX_STAGGER_S = float(os.getenv("DELEGATE_CODEX_STAGGER_S", "2.5"))  # min gap between launches, account-wide
 CODEX_MAX_RETRIES = 3  # per job, throttle only
 CODEX_BACKOFF_S = (5, 10, 20, 40, 60)  # used when the server gives no retry hint
@@ -4135,7 +4150,7 @@ _CODEX_SECRET_FREE_FIELDS = (
     "id", "status", "model", "effort", "why", "tag", "workdir", "sandbox", "timeout_s", "task_preview",
     "submitted_at", "started_at", "finished_at", "pid", "error", "final_response",
     "out_file", "pstart", "project", "root", "queue_reason", "retry_count", "retry_at",
-    "not_before", "last_activity", "exit_code", "session_id", "failure_kind",
+    "not_before", "last_activity", "exit_code", "session_id", "failure_kind", "policy_warning",
 ) + METADATA_FIELDS
 
 _codex_jobs: dict[str, dict] = {}
@@ -4396,7 +4411,7 @@ def _num(v, hi: float | None = None) -> float | None:
 
 _CODEX_JOB_STATUSES = frozenset({"queued", "running"}) | _CODEX_TERMINAL
 _CODEX_JOB_STR_FIELDS = ("model", "effort", "why", "tag", "workdir", "sandbox", "task_preview", "error", "out_file",
-                         "pstart", "project", "root", "queue_reason", "session_id", "failure_kind")
+                         "pstart", "project", "root", "queue_reason", "session_id", "failure_kind", "policy_warning")
 _CODEX_JOB_NUM_FIELDS = ("timeout_s", "submitted_at", "started_at", "finished_at", "retry_at",
                          "not_before", "last_activity")
 
@@ -4464,6 +4479,13 @@ def _codex_sanitize_shared(d: dict, now: float) -> tuple[dict, bool]:
             bad = True
         else:
             clean["auth_failed"] = {"at": at, "by": af.get("by") if isinstance(af.get("by"), str) else ""}
+    mu = d.get("mediup")
+    if mu is not None:
+        if isinstance(mu, list):
+            ok = [t for t in (_num(x, now) for x in mu) if t is not None and now - t < 3600]
+            clean["mediup"] = ok[-1000:]
+        else:
+            bad = True
     ll = d.get("last_launch")
     if ll is not None:
         v = _num(ll, now + 60)
@@ -4743,7 +4765,63 @@ def _codex_quota_gate(allow_over_quota: bool) -> tuple[dict | None, str | None, 
     warning = None
     if pct > CODEX_QUOTA_WARN:
         warning = f"cuota semanal de Codex al {pct:g}% (aviso > {CODEX_QUOTA_WARN:g}%)"
-    return None, warning, pct > CODEX_QUOTA_DOWNGRADE and not allow_over_quota
+    return None, warning, pct >= CODEX_QUOTA_DOWNGRADE and not allow_over_quota
+
+
+def _codex_xhigh_policy(effort: str, label: str) -> tuple[str, str | None]:
+    """max/xhigh need DELEGATE_CODEX_ALLOW_XHIGH=1; otherwise they run as 'high' (job not failed)."""
+    if effort in ("xhigh", "max") and not CODEX_ALLOW_XHIGH:
+        return "high", (f"{label}: effort {effort!r} reducido a 'high' "
+                        "(DELEGATE_CODEX_ALLOW_XHIGH=1 lo permite)")
+    return effort, None
+
+
+def _codex_mediup_take() -> bool:
+    """Take one slot of the account-wide hourly medium-or-higher budget (shared.json, all servers)."""
+    limit = CODEX_MEDIUP_PER_HOUR
+    if limit < 0:
+        return True
+
+    def upd(st: dict) -> bool:
+        now = time.time()
+        used = [t for t in st.get("mediup", []) if now - float(t) < 3600]
+        ok = len(used) < limit
+        if ok:
+            used.append(now)
+        st["mediup"] = used
+        return ok
+
+    return bool(_codex_shared_update(upd))
+
+
+def _codex_launch_policy(effort: str, allow_over_quota: bool, label: str, *,
+                         take_budget: bool = True) -> tuple[str, list[str]]:
+    """Re-applied right before a job launches (not only at submit): xhigh/max cap, weekly quota
+    (>= threshold; missing telemetry counts as unknown and is NOT unrestricted), and the shared
+    hourly budget for medium-or-higher jobs. Always downgrades, never refuses."""
+    warns: list[str] = []
+    effort, w = _codex_xhigh_policy(effort, label)
+    if w:
+        warns.append(w)
+    if effort != "low" and not allow_over_quota:
+        pct = _codex_weekly_used_percent()
+        if pct is None:
+            warns.append(f"{label}: effort {effort!r} reducido a 'low': cuota semanal de Codex desconocida "
+                         "(sin telemetría); allow_over_quota=true lo permite")
+            effort = "low"
+        elif pct >= CODEX_QUOTA_DOWNGRADE:
+            warns.append(_codex_downgrade_warning(None, label, effort))
+            effort = "low"
+    if effort != "low" and take_budget:
+        try:
+            ok = _codex_mediup_take()
+        except CodexLockError:
+            ok = False
+        if not ok:
+            warns.append(f"{label}: effort {effort!r} reducido a 'low': presupuesto horario de jobs medium+ "
+                         f"agotado (DELEGATE_CODEX_MEDIUP_PER_HOUR={CODEX_MEDIUP_PER_HOUR})")
+            effort = "low"
+    return effort, warns
 
 
 def _codex_downgrade_warning(warning: str | None, job: str, effort: str) -> str:
@@ -5092,6 +5170,12 @@ async def _codex_runner(jid: str) -> None:
     wd = asyncio.get_running_loop().create_task(_codex_watchdog(jid, max(0, deadline - time.monotonic())))
     try:
         async with asyncio.timeout_at(deadline):
+            new_effort, lw = _codex_launch_policy(
+                j["effort"], bool(rt.get("allow_over_quota")), jid,
+                take_budget=not int(j.get("retry_count") or 0))
+            if lw:
+                j["policy_warning"] = "; ".join(lw)
+            j["effort"] = new_effort
             await _codex_stagger()
             res = await _run_codex_job(
                 rt["task"], j["model"], j["effort"], j["workdir"], j["sandbox"],
@@ -5199,7 +5283,7 @@ def _codex_job_view(j: dict, owner: dict | None = None, *, full: bool = False) -
         view["retry_count"] = j["retry_count"]
     if j.get("last_activity"):
         view["last_activity_age_s"] = round(max(now - j["last_activity"], 0), 1)
-    for k in ("exit_code", "session_id", "failure_kind", "why", "tag"):
+    for k in ("exit_code", "session_id", "failure_kind", "why", "tag", "policy_warning"):
         if j.get(k) is not None:
             view[k] = j[k]
     if owner is None:
@@ -5222,7 +5306,7 @@ def _codex_job_view(j: dict, owner: dict | None = None, *, full: bool = False) -
 async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dict:
     """Queue Codex jobs atomically. Start the returned watch with Monitor now.
     Each task needs task and accepts workdir, model, effort, sandbox, timeout_s, preset,
-    context_file and tag. Non-low effort requires why (1–300 chars). Quota may cause a
+    context_file and tag. Non-low effort and any astra model require why (1–300 chars). Quota may cause a
     downgrade or refusal unless allow_over_quota=True. Never send PHI/PII.
     Done is not verification. See README for sandbox and context-file limits.
     """
@@ -5333,6 +5417,9 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
         if downgrade and effort != "low":
             warning = _codex_downgrade_warning(warning, jid, effort)
             effort = "low"
+        effort, xw = _codex_xhigh_policy(effort, jid)
+        if xw:
+            warning = f"{warning}; {xw}" if warning else xw
         _codex_jobs[jid] = {
             "id": jid, "status": "queued", "model": p["model"], "effort": effort,
             "why": p["why"], "tag": p["tag"],
@@ -5343,6 +5430,7 @@ async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dic
             "project": p["ident"][0], "root": p["ident"][1], "retry_count": 0,
         }
         _codex_rt[jid] = {"chain_id": chain_id, "task": p["task"], "proc": None, "atask": None, "locks": None,
+                          "allow_over_quota": bool(allow_over_quota),
                           "deadline": time.monotonic() + p["timeout_s"]}
         if locks is not None:
             _codex_start(jid, locks)
