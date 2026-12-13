@@ -227,3 +227,41 @@ def test_confined_cmd_disables_multi_agent_before_terminator(monkeypatch, tmp_pa
     for flag in ("multi_agent_v2", "multi_agent"):
         j = head.index(flag)
         assert head[j - 1] == "--disable"
+
+
+# Security LOWs on #94: the budget fails closed
+def _shared_path():
+    return server._codex_state_dir() / "shared.json"
+
+
+@pytest.mark.parametrize("content", ["{not json", '{"mediup": "oops"}', "[1, 2]"])
+def test_corrupt_shared_state_exhausts_budget(monkeypatch, content):
+    _quota(monkeypatch, 5)
+    _shared_path().write_text(content)
+    got, warns = server._codex_launch_policy("medium", False, "j")
+    assert got == "low" and any("presupuesto" in w for w in warns)
+    # the reset must not stick: the next launch is still over budget
+    assert server._codex_launch_policy("high", False, "k")[0] == "low"
+
+
+@pytest.mark.parametrize("exc", [server.CodexLockError("timeout"), OSError("disk"), RuntimeError("boom")])
+def test_state_failure_in_launch_policy_runs_low(monkeypatch, exc):
+    _quota(monkeypatch, 5)
+
+    def boom(fn):
+        raise exc
+
+    monkeypatch.setattr(server, "_codex_shared_update", boom)
+    got, warns = server._codex_launch_policy("medium", False, "j")
+    assert got == "low" and any("presupuesto" in w for w in warns)
+
+
+def test_mediup_cap_is_clamped_to_1000(monkeypatch):
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    monkeypatch.setenv("DELEGATE_CODEX_MEDIUP_PER_HOUR", "999999")
+    out = subprocess.run([sys.executable, "-c", "import server; print(server.CODEX_MEDIUP_PER_HOUR)"],
+                         cwd=root, capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip().splitlines()[-1] == "1000", out.stderr[-500:]

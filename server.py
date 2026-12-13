@@ -4132,7 +4132,7 @@ CODEX_QUOTA_DOWNGRADE = float(os.getenv("DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT", "7
 CODEX_MAX_PER_PROJECT = int(os.getenv("DELEGATE_CODEX_MAX_PER_PROJECT", "6"))  # project = git common dir
 # Token-spend guards (measured 2026-12: medium = 2x tokens/session vs low, xhigh/max = 3-5x).
 CODEX_ALLOW_XHIGH = os.getenv("DELEGATE_CODEX_ALLOW_XHIGH", "0").lower() in ("1", "true", "yes")
-CODEX_MEDIUP_PER_HOUR = int(os.getenv("DELEGATE_CODEX_MEDIUP_PER_HOUR", "20"))  # < 0 = unlimited
+CODEX_MEDIUP_PER_HOUR = min(int(os.getenv("DELEGATE_CODEX_MEDIUP_PER_HOUR", "20")), 1000)  # < 0 = unlimited; cap 1000 (stored timestamps)
 CODEX_STAGGER_S = float(os.getenv("DELEGATE_CODEX_STAGGER_S", "2.5"))  # min gap between launches, account-wide
 CODEX_MAX_RETRIES = 3  # per job, throttle only
 CODEX_BACKOFF_S = (5, 10, 20, 40, 60)  # used when the server gives no retry hint
@@ -4496,6 +4496,11 @@ def _codex_sanitize_shared(d: dict, now: float) -> tuple[dict, bool]:
     return clean, bad
 
 
+def _codex_budget_tombstone() -> dict:
+    """Exhausted medium+ budget for the next hour (used when shared.json had to be quarantined)."""
+    return {"mediup": [time.time()] * 1000}
+
+
 def _codex_shared_read() -> dict:
     base = _codex_state_dir_safe()
     path = base / "shared.json"
@@ -4512,11 +4517,17 @@ def _codex_shared_read() -> dict:
     if not isinstance(d, dict):
         logging.getLogger(__name__).warning("codex shared.json malformed; quarantined")
         _quarantine(path)
-        return {}
+        clean = _codex_budget_tombstone()  # fail closed: the medium+ budget must not reset to full
+        try:
+            _write_json_atomic(path, clean)
+        except OSError:
+            pass
+        return clean
     clean, bad = _codex_sanitize_shared(d, time.time())
     if bad:
         logging.getLogger(__name__).warning("codex shared.json had malformed fields; quarantined")
         _quarantine(path)
+        clean.update(_codex_budget_tombstone())
         try:
             _write_json_atomic(path, clean)  # keep the valid part for every other server
         except OSError:
@@ -4815,7 +4826,8 @@ def _codex_launch_policy(effort: str, allow_over_quota: bool, label: str, *,
     if effort != "low" and take_budget:
         try:
             ok = _codex_mediup_take()
-        except CodexLockError:
+        except Exception as e:  # noqa: BLE001 - unreadable state must lower effort, never fail the job
+            logging.getLogger(__name__).warning("codex medium+ budget unavailable: %s", redacted_exception(e))
             ok = False
         if not ok:
             warns.append(f"{label}: effort {effort!r} reducido a 'low': presupuesto horario de jobs medium+ "

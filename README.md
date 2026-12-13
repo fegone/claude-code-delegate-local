@@ -129,7 +129,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_CODEX_STAGGER_S`, `DELEGATE_CODEX_LOCK_WAIT_S` | 2.5 / 600 | Launch spacing and blocking tool lock wait in seconds. |
 | `DELEGATE_CODEX_QUOTA_WARN`, `DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT`, `DELEGATE_CODEX_QUOTA_REFUSE_PCT` | 65 / 70 / unset | Weekly usage thresholds for warnings, lowering effort, and refusing new requests. |
 | `DELEGATE_CODEX_ALLOW_XHIGH` | 0 | `xhigh` and `max` need this set to 1 (plus `why`); otherwise the job runs at `high` and carries a warning. |
-| `DELEGATE_CODEX_MEDIUP_PER_HOUR` | 20 | Account-wide hourly budget (shared by all delegate servers) for jobs at `medium` or above; over budget a job runs at `low` with a warning. Negative = unlimited. |
+| `DELEGATE_CODEX_MEDIUP_PER_HOUR` | 20 | Account-wide hourly budget (shared by all delegate servers) for jobs at `medium` or above; over budget a job runs at `low` with a warning. Negative = unlimited; values above 1000 are clamped to 1000. If the shared state is corrupt or unreadable the budget counts as spent. |
 | `DELEGATE_CODEX_ALLOW_DANGER`, `DELEGATE_CODEX_STDOUT_CAP` | 0 / 512 KiB | Opt in to `danger-full-access` and set the stdout buffer limit. |
 | `DELEGATE_AGY_BIN` | Unset | Optional path to the Antigravity CLI. |
 | `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Required opt-in for Antigravity, and its own `--sandbox` flag (default on, which breaks agy's shell). `0` makes the shell work but lets the worker read keychain items through `/usr/bin/security`; see docs/CODEX-HOST.md. The outer jail is always active. |
