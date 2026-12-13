@@ -69,7 +69,7 @@ _ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMP
 PUBLIC_FIELDS = ("id", "status", "model", "effort", "family", "workdir", "timeout_s", "task_preview",
                  "submitted_at", "started_at", "finished_at", "pid", "error", "final_response",
                  "conversation_id", "usage", "duration_s", "exit_code", "queue_reason",
-                 "quota_exhausted", "failover", "root") + METADATA_FIELDS
+                 "quota_exhausted", "failover", "root", "read_only") + METADATA_FIELDS
 
 _SECRET_PATS = (
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
@@ -113,6 +113,31 @@ DENIED_EXEC_LITERAL = ("/usr/bin/open", "/usr/bin/osascript", "/usr/bin/xdg-open
 DENIED_EXEC_SUBPATH = ("/Applications", "/System/Applications")
 DENIED_MACH = ("com.apple.coreservices.launchservicesd", "com.apple.lsd.open", "com.apple.coreservices.appleevents")
 _BAD_PATH_CHARS = re.compile(r'["\\\x00-\x1f]')
+
+
+def _sb_any_case(pattern: str) -> str:
+    """Seatbelt regexes have no case flag: spell each ASCII letter as [Xx] (the volume is case-insensitive)."""
+    out, in_class = [], False
+    for ch in pattern:
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        out.append(f"[{ch.upper()}{ch.lower()}]" if ch.isascii() and ch.isalpha() and not in_class else ch)
+    return "".join(out)
+
+
+# Secret file names (POSIX ERE on the full path) that no jailed process may read, write, link or clone:
+# their content would come back to the host model. A list of names is never complete: keep secrets out of
+# the workdir. Shared by the HTTP agent's shell (server.py) and the agy jail.
+SECRET_SB_REGEXES = tuple(_sb_any_case(p) for p in (
+    r"/\.env(\.[^/]*)?$",
+    r"\.env$",
+    r"/\.(envrc|netrc|npmrc|pypirc|pgpass|git-credentials)$",
+    r"/credentials([._-][^/]*)?\.json$",
+    r"\.(pem|key|p12|pfx|jks|keystore|tfvars)$",
+    r"/id_(rsa|ed25519|ecdsa|dsa|neola)[^/]*$",
+))
 
 
 def danger_allowed() -> bool:
@@ -214,6 +239,14 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
         # A checkout can provide MCP settings independently of the private HOME.
         for name in (".gemini", ".mcp.json"):
             L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(wd, name))}"))')
+    if not shell:
+        # Files a host agent (Codex, Claude Code, Antigravity) loads as instructions, settings or MCP servers
+        # when it opens the project later. The job may read them but never plant or change them (phase D pilot).
+        names = _sb_any_case(r"(\.codex|\.claude|\.gemini|\.cursor|\.vscode|\.mcp\.json|AGENTS\.md|AGENTS\.override\.md"
+                             r"|GEMINI\.md|CLAUDE\.md|CLAUDE\.local\.md)(/.*)?$")
+        # Fold the path character by character: _sb_any_case would misread a "[" inside the workdir name.
+        folded_wd = "".join(f"[{c.upper()}{c.lower()}]" if c.isascii() and c.isalpha() else re.escape(c) for c in wd)
+        L.append(f'(deny file-write* (regex #"^{folded_wd}/(.*/)?{names}"))')
     if shell:
         for temp in tmp_dirs:
             L.append(f'(allow file-read* (subpath "{_sb_path(temp)}"))')
@@ -578,9 +611,27 @@ def _scratch_allowed(real: str) -> bool:
     return True
 
 
+def _outside_allowed_root(real: str) -> bool:
+    """Host profile: with DELEGATE_ALLOWED_ROOT set, the workdir must be that directory or a descendant.
+    realpath on both sides, so a symlink pointing out of the root fails; an unusable root fails closed."""
+    root = os.getenv("DELEGATE_ALLOWED_ROOT")
+    if root is None:
+        return False
+    try:
+        allowed = pathlib.Path(root)
+        return not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
 def _scratch_error(workdir: str) -> dict | None:
+    """Run at submit, when the job leaves the queue and right before spawn: a directory can be swapped for a
+    symlink while the job waits (the stored path must still be its own realpath)."""
     try:
         if os.path.realpath(workdir, strict=True) == workdir and _scratch_allowed(workdir):
+            if _outside_allowed_root(workdir):
+                return {"success": False, "failure_kind": "workdir_forbidden",
+                        "error": "Gemini workdir is outside DELEGATE_ALLOWED_ROOT"}
             return None
     except (OSError, ValueError, RuntimeError):
         pass
@@ -588,7 +639,8 @@ def _scratch_error(workdir: str) -> dict | None:
             "error": "workdir must be a dedicated work tree outside HOME root and credential stores"}
 
 
-def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, allow_danger: bool = False) -> tuple[dict | None, dict]:
+def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, allow_danger: bool = False,
+             read_only: bool = False) -> tuple[dict | None, dict]:
     """Returns (error | None, normalized {workdir, effort, model, timeout_s, family})."""
     if not danger_allowed():
         return {"success": False,
@@ -625,6 +677,8 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, all
     timeout_s = max(1, int(min(timeout_s, MAX_TIMEOUT_S)))
     if allow_danger is not True:
         return {"success": False, "error": "Gemini requires explicit allow_danger=true for each task"}, {}
+    if not isinstance(read_only, bool):
+        return {"success": False, "error": "read_only must be true or false"}, {}
     if not os.path.isabs(workdir):
         return {"success": False, "failure_kind": "workdir_forbidden",
                 "error": "workdir must be an absolute directory"}, {}
@@ -636,7 +690,8 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, all
         return {"success": False, "error": "workdir cannot be resolved"}, {}
     if err := _scratch_error(wd):
         return err, {}
-    return None, {"workdir": wd, "allow_danger": True, "effort": eff, "model": model, "timeout_s": timeout_s, "family": fam}
+    return None, {"workdir": wd, "allow_danger": True, "effort": eff, "model": model, "timeout_s": timeout_s, "family": fam,
+                     "read_only": read_only}
 
 
 AGY_SANDBOX_FLAG = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "1").lower() in ("1", "true", "yes")
@@ -784,7 +839,9 @@ async def run_agy(task: str, norm: dict, on_proc=None) -> dict:
         fd, profile_path = tempfile.mkstemp(prefix="gemini-jail-", suffix=".sb", dir=agy_home)
         with os.fdopen(fd, "w") as f:
             f.write(build_profile(norm["workdir"], tmp_dirs=(temp_dir,), git_dirs=git_dirs,
-                                  agy_home=agy_home, agy_binary=binary))
+                                  agy_home=agy_home, agy_binary=binary,
+                                  read_only=norm.get("read_only") is True,
+                                  secret_regexes=SECRET_SB_REGEXES))
     except (OSError, ValueError) as e:
         shutil.rmtree(agy_home, ignore_errors=True)
         return {"success": False, "error": f"no se pudo generar el perfil de sandbox: {redacted_exception(e)}"}
@@ -1066,7 +1123,7 @@ class GeminiJobs:
                 continue
             err, norm = validate(t.get("task"), t.get("workdir", "."), t.get("effort", DEFAULT_EFFORT),
                                  t.get("timeout_s", DEFAULT_TIMEOUT_S), t.get("family", DEFAULT_FAMILY),
-                                 t.get("allow_danger", False))
+                                 t.get("allow_danger", False), t.get("read_only", False))
             if err:
                 errors.append({"index": i, **err})
             else:
@@ -1091,14 +1148,14 @@ class GeminiJobs:
             self.jobs[jid] = {
                 "id": jid, "status": "queued", "model": norm["model"], "effort": norm["effort"],
                 "family": norm["family"],
-                "workdir": norm["workdir"], "timeout_s": norm["timeout_s"],
+                "workdir": norm["workdir"], "timeout_s": norm["timeout_s"], "read_only": norm["read_only"],
                 "task_preview": task.strip()[:60], "submitted_at": time.time(),
                 "root": _checkout_root(norm["workdir"]), "queue_reason": "waiting_for_slot",
             }
             if "tag" in norm:
                 self.jobs[jid]["tag"] = norm["tag"]
             self.rt[jid] = {"chain_id": chain_id, "task": task,
-                            "allow_danger": norm.get("allow_danger", False), "proc": None,
+                            "allow_danger": norm.get("allow_danger", False), "read_only": norm["read_only"], "proc": None,
                             "atask": None, "done": asyncio.Event(), "result": None}
             self.queue.append(jid)
             out.append({"index": i, "id": jid, "status": "queued"})
@@ -1147,6 +1204,7 @@ class GeminiJobs:
     async def _run(self, jid: str) -> None:
         j, rt = self.jobs[jid], self.rt[jid]
         norm = {"_jid": jid, "_chain_id": rt.get("chain_id"), "allow_danger": rt.get("allow_danger", False),
+                "read_only": rt.get("read_only") is True,
                 "workdir": j["workdir"], "effort": j["effort"], "model": j["model"],
                 "family": j.get("family", DEFAULT_FAMILY),
                 "timeout_s": j["timeout_s"]}
@@ -1205,10 +1263,11 @@ class GeminiJobs:
             self.rt.pop(k, None)
 
     async def run_blocking(self, task: str, workdir: str, effort: str, timeout_s, family: str = DEFAULT_FAMILY,
-                           *, allow_danger: bool = False) -> dict:
+                           *, allow_danger: bool = False, read_only: bool = False) -> dict:
         """delegate_to_gemini: same caps, per-workdir lock and kill_all as submit (L4)."""
         sub = await self.submit([{"task": task, "workdir": workdir, "effort": effort,
-                                  "timeout_s": timeout_s, "family": family, "allow_danger": allow_danger}])
+                                  "timeout_s": timeout_s, "family": family, "allow_danger": allow_danger,
+                                  "read_only": read_only}])
         if "jobs" not in sub or "id" not in (sub["jobs"][0] if sub["jobs"] else {}):
             return sub if not sub.get("jobs") else {"success": False, **sub["jobs"][0]}
         jid = sub["jobs"][0]["id"]
