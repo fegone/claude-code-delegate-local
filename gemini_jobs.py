@@ -608,9 +608,27 @@ def _scratch_allowed(real: str) -> bool:
     return True
 
 
+def _outside_allowed_root(real: str) -> bool:
+    """Host profile: with DELEGATE_ALLOWED_ROOT set, the workdir must be that directory or a descendant.
+    realpath on both sides, so a symlink pointing out of the root fails; an unusable root fails closed."""
+    root = os.getenv("DELEGATE_ALLOWED_ROOT")
+    if root is None:
+        return False
+    try:
+        allowed = pathlib.Path(root)
+        return not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
 def _scratch_error(workdir: str) -> dict | None:
+    """Run at submit, when the job leaves the queue and right before spawn: a directory can be swapped for a
+    symlink while the job waits (the stored path must still be its own realpath)."""
     try:
         if os.path.realpath(workdir, strict=True) == workdir and _scratch_allowed(workdir):
+            if _outside_allowed_root(workdir):
+                return {"success": False, "failure_kind": "workdir_forbidden",
+                        "error": "Gemini workdir is outside DELEGATE_ALLOWED_ROOT"}
             return None
     except (OSError, ValueError, RuntimeError):
         pass
