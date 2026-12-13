@@ -3722,8 +3722,21 @@ async def _validate_codex_request(
         for p in _codex_denied_dirs(home)
     ):
         return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}, norm
+    root_env = os.getenv("DELEGATE_ALLOWED_ROOT")
+    if root_env is not None:
+        # Host profile: same confinement as validate_claude_workdir (realpath on both sides).
+        try:
+            allowed = pathlib.Path(root_env)
+            if not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True)):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError):
+            return {"success": False, "failure_kind": "workdir_forbidden",
+                    "error": "Codex workdir is outside DELEGATE_ALLOWED_ROOT"}, norm
     if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
         return {"success": False, "error": f"sandbox inválido: {sandbox}"}, norm
+    if sandbox == "danger-full-access" and root_env is not None:
+        return {"success": False, "failure_kind": "sandbox_forbidden",
+                "error": "sandbox 'danger-full-access' is refused while DELEGATE_ALLOWED_ROOT is set"}, norm
     if sandbox == "danger-full-access" and not CODEX_ALLOW_DANGER:
         return {
             "success": False,
