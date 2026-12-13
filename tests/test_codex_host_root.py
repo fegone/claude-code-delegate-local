@@ -107,3 +107,10 @@ def test_without_root_the_stock_sandbox_flag_is_kept(monkeypatch):
     cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
     assert cmd[cmd.index("-s") + 1] == "read-only"
     assert not any("default_permissions" in c for c in cmd)
+
+
+def test_worker_command_disables_both_delegate_server_names(monkeypatch):
+    monkeypatch.delenv("DELEGATE_ALLOW_NESTED", raising=False)
+    cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
+    for name in ("claude-delegate-local", "delegate-local"):
+        assert f'mcp_servers.{name}={{command="/usr/bin/false",enabled=false}}' in cmd

@@ -3523,7 +3523,8 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
         # "apps" and "plugins" would load the ChatGPT account's connectors (GitHub, finance, ...) into the worker.
         cmd += ["--ignore-user-config", "--disable", "hooks", "--disable", "skill_mcp_dependency_install",
                 "--disable", "apps", "--disable", "plugins",
-                "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}']
+                "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}',
+                "-c", 'mcp_servers.delegate-local={command="/usr/bin/false",enabled=false}']
     if sqlite_home:
         cmd += ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
     if effort:
