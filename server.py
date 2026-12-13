@@ -3708,6 +3708,31 @@ def _codex_prompt(task: str, workdir: str, preset: str | None, context_file: str
     return task
 
 
+def _codex_workdir_error(real: str) -> dict | None:
+    """Denylist and DELEGATE_ALLOWED_ROOT checks on an already-resolved workdir. Run at submit and again
+    right before spawn (a directory can be swapped for a symlink while the job waits)."""
+    if workdir_forbidden(real, (CODEX_STATE_DIR,)):
+        return {"success": False, "failure_kind": "workdir_forbidden",
+                "error": "workdir sensible: overlaps a protected job-state directory"}
+    home = os.path.realpath(os.path.expanduser("~"))
+    if real in ("/", home) or any(
+        real == p or real.startswith(p + os.sep)
+        for p in _codex_denied_dirs(home)
+    ):
+        return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}
+    root_env = os.getenv("DELEGATE_ALLOWED_ROOT")
+    if root_env is not None:
+        # Host profile: same confinement as validate_claude_workdir (realpath on both sides).
+        try:
+            allowed = pathlib.Path(root_env)
+            if not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True)):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError):
+            return {"success": False, "failure_kind": "workdir_forbidden",
+                    "error": "Codex workdir is outside DELEGATE_ALLOWED_ROOT"}
+    return None
+
+
 async def _validate_codex_request(
     task: str, workdir: str, model: str, effort: str, sandbox: str, *, why: str | None = None,
 ) -> tuple[dict | None, tuple[str, str, str]]:
@@ -3730,25 +3755,11 @@ async def _validate_codex_request(
     if not os.path.isdir(workdir_abs):
         return {"success": False, "error": f"workdir no existe: {workdir_abs}"}, norm
     real = os.path.realpath(workdir_abs)
-    if workdir_forbidden(real, (CODEX_STATE_DIR,)):
-        return {"success": False, "failure_kind": "workdir_forbidden",
-                "error": "workdir sensible: overlaps a protected job-state directory"}, norm
-    home = os.path.realpath(os.path.expanduser("~"))
-    if real in ("/", home) or any(
-        real == p or real.startswith(p + os.sep)
-        for p in _codex_denied_dirs(home)
-    ):
-        return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}, norm
+    norm = (model, effort, real)  # callers spawn in the resolved path; _run_codex_job re-checks it
+    werr = _codex_workdir_error(real)
+    if werr:
+        return werr, norm
     root_env = os.getenv("DELEGATE_ALLOWED_ROOT")
-    if root_env is not None:
-        # Host profile: same confinement as validate_claude_workdir (realpath on both sides).
-        try:
-            allowed = pathlib.Path(root_env)
-            if not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True)):
-                raise ValueError
-        except (OSError, RuntimeError, ValueError):
-            return {"success": False, "failure_kind": "workdir_forbidden",
-                    "error": "Codex workdir is outside DELEGATE_ALLOWED_ROOT"}, norm
     if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
         return {"success": False, "error": f"sandbox inválido: {sandbox}"}, norm
     if sandbox == "danger-full-access" and root_env is not None:
@@ -3879,6 +3890,13 @@ async def _run_codex_job(
     called right after spawn so a job manager can kill the process group on cancel.
     Each run gets its own SQLITE_HOME under the state dir (the shared login stays in
     CODEX_HOME) to avoid SQLite contention between parallel agents."""
+    real = os.path.realpath(workdir_abs)
+    werr = _codex_workdir_error(real) if os.path.isdir(real) else {"success": False, "error": "workdir no existe"}
+    if werr is None and real != workdir_abs:
+        werr = {"success": False, "error": "workdir changed since submit"}
+    if werr is not None:
+        werr.setdefault("failure_kind", "workdir_forbidden")
+        return werr
     sqlite_home = ""
     try:
         sqlite_home = str(enforce_isolation(_codex_state_dir() / "sqlite" / (job_id or f"run-{uuid.uuid4().hex[:12]}")))
