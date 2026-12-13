@@ -97,6 +97,12 @@ def test_delegate_to_codex_refuses_a_swapped_workdir(tmp_path, monkeypatch):
     (root / "a").mkdir(parents=True)
     outside.mkdir()
     monkeypatch.setenv("DELEGATE_ALLOWED_ROOT", str(root))
+    # Fresh chain: other tests in the session share the default chain's job budget.
+    state = tmp_path / "chain-state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("DELEGATE_CHAIN_STATE_DIR", str(state))
+    monkeypatch.setenv("DELEGATE_CHAIN_ID", "recheck-" + tmp_path.name.replace("_", "-"))
+    monkeypatch.setenv("DELEGATE_CHAIN_BUDGET", "8")
     real_validate = server._validate_codex_request
 
     async def validate_then_swap(*args, **kwargs):
