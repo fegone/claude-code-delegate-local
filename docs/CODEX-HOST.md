@@ -42,6 +42,10 @@ startup_timeout_sec = 60
 tool_timeout_sec = 3600
 enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude",
   "submit_codex", "poll_codex", "cancel_codex"]
+
+# The host delegates through the delegate MCP only, never native subagents (they cost ~37% of exec tokens).
+[agents]
+enabled = false
 ```
 
 `CODEX_HOME` and `DELEGATE_CODEX_STATE_DIR` matter from phase B on: without them the Codex worker falls back
