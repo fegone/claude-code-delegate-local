@@ -153,8 +153,8 @@ def test_validate_read_only_must_be_a_bool(tmp_path, monkeypatch):
 async def test_submit_carries_read_only_to_the_run(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
-    state = tmp_path / "chain"
-    state.mkdir()
+    state = tmp_path / "chain-state"
+    state.mkdir(mode=0o700)
     seen = {}
 
     async def fake(task, norm, on_proc=None):
@@ -162,7 +162,7 @@ async def test_submit_carries_read_only_to_the_run(tmp_path, monkeypatch):
         return {"success": True, "response": "ok"}
 
     monkeypatch.setenv("DELEGATE_CHAIN_STATE_DIR", str(state))
-    monkeypatch.setenv("DELEGATE_CHAIN_ID", "phase-d-test")
+    monkeypatch.setenv("DELEGATE_CHAIN_ID", "phase-d-" + tmp_path.name.replace("_", "-"))
     monkeypatch.setenv("DELEGATE_CHAIN_BUDGET", "8")
     monkeypatch.setenv(g.ALLOW_DANGER_ENV, "1")
     monkeypatch.setattr(g, "agy_bin", lambda: "fake")
