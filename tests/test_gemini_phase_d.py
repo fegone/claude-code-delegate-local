@@ -94,6 +94,8 @@ def _host_rule(profile):
 @pytest.mark.parametrize("rel,blocked", [
     ("AGENTS.md", True), ("agents.md", True), ("sub/AGENTS.md", True), (".codex/config.toml", True),
     (".claude/settings.json", True), ("a/.claude/x", True), (".mcp.json", True), (".gemini/settings.json", True),
+    ("GEMINI.md", True), ("CLAUDE.md", True), ("a/CLAUDE.local.md", True), ("AGENTS.override.md", True),
+    (".cursor/rules/x.mdc", True), (".vscode/tasks.json", True), ("claude.MD", True),
     ("src/main.py", False), ("docs/AGENTS.md.txt", False), ("README.md", False), ("codex/x", False),
 ])
 def test_host_config_files_are_write_protected(tmp_path, rel, blocked):
@@ -103,6 +105,18 @@ def test_host_config_files_are_write_protected(tmp_path, rel, blocked):
     assert bool(re.search(pattern, f"{wd}/{rel}")) is blocked
     # the deny comes after the workdir write allow, so it wins
     assert profile.index(pattern) > profile.index("(allow file-write*")
+
+
+def test_host_file_rule_still_folds_case_when_the_workdir_has_a_bracket(tmp_path):
+    wd = tmp_path / "wd[1]"
+    wd.mkdir()
+    profile = g.build_profile(str(wd), home=str(tmp_path), tmp_dirs=())
+    pattern = _host_rule(profile)
+    real = os.path.realpath(wd)
+    for rel in ("agents.md", "Claude.MD", ".VSCODE/tasks.json", ".Codex/x"):
+        assert re.search(pattern, f"{real}/{rel}"), rel
+    assert not re.search(pattern, f"{real}/src/main.py")
+    assert not re.search(pattern, f"{os.path.dirname(real)}/wd1/AGENTS.md")
 
 
 def test_shell_profile_has_no_host_file_rule(tmp_path):

@@ -242,8 +242,11 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     if not shell:
         # Files a host agent (Codex, Claude Code, Antigravity) loads as instructions, settings or MCP servers
         # when it opens the project later. The job may read them but never plant or change them (phase D pilot).
-        host_files = rf"^{re.escape(wd)}/(.*/)?(\.codex|\.claude|\.gemini|\.mcp\.json|AGENTS\.md)(/.*)?$"
-        L.append(f'(deny file-write* (regex #"{_sb_any_case(host_files)}"))')
+        names = _sb_any_case(r"(\.codex|\.claude|\.gemini|\.cursor|\.vscode|\.mcp\.json|AGENTS\.md|AGENTS\.override\.md"
+                             r"|GEMINI\.md|CLAUDE\.md|CLAUDE\.local\.md)(/.*)?$")
+        # Fold the path character by character: _sb_any_case would misread a "[" inside the workdir name.
+        folded_wd = "".join(f"[{c.upper()}{c.lower()}]" if c.isascii() and c.isalpha() else re.escape(c) for c in wd)
+        L.append(f'(deny file-write* (regex #"^{folded_wd}/(.*/)?{names}"))')
     if shell:
         for temp in tmp_dirs:
             L.append(f'(allow file-read* (subpath "{_sb_path(temp)}"))')
