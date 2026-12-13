@@ -6,9 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed (2026-12-12. agy shell works inside the jail)
+### Changed (2026-12-12. agy jail: clipboard and signals denied, shell stays opt-in)
 
-agy is no longer launched with its own `--sandbox` inside our Seatbelt jail: a nested `sandbox_apply()` is refused by macOS under a profile with deny rules, so every agy shell command failed with rc 71. `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=1` forces the flag back on. Measured table in `docs/CODEX-HOST.md`.
+The agy jail now denies the clipboard (`pbpaste`) and signals to other processes. agy keeps its own `--sandbox` by default (its shell fails, rc 71, nested Seatbelt); `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=0` makes the shell work but exposes login keychain items via `/usr/bin/security`, which agy needs to sign in. `_build_cmd` refuses flag-off without a jail. Measurements in `docs/CODEX-HOST.md`.
 
 ### Changed (2026-12-11. Codex `astra` alias now resolves to `gpt-6.3-astra`)
 

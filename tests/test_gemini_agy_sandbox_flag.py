@@ -1,5 +1,7 @@
-"""agy's own --sandbox must not be passed when agy runs inside our Seatbelt jail: macOS refuses a nested
-sandbox_apply() under a profile with deny rules, which breaks every agy shell command (rc 71)."""
+"""agy's own --sandbox stays ON by default (its shell is then broken, rc 71, but the worker cannot read the
+keychain). Turning it off is an explicit opt-in because the shell can then run /usr/bin/security."""
+import pytest
+
 import gemini_jobs as g
 
 
@@ -8,33 +10,28 @@ def _cmd(monkeypatch, flag, profile):
     return g._build_cmd("/bin/agy", "m", 5, profile)
 
 
-def test_jailed_default_has_no_own_sandbox(monkeypatch):
-    cmd = _cmd(monkeypatch, None, "/p.sb")
+@pytest.mark.parametrize("raw,want", [(None, True), ("", True), ("1", True), ("yes", True), ("true", True),
+                                      ("0", False), ("no", False), ("false", False), (" 0 ", False)])
+def test_parse_sandbox_flag(raw, want):
+    assert g.parse_sandbox_flag(raw) is want
+
+
+def test_jailed_default_keeps_own_sandbox(monkeypatch):
+    cmd = _cmd(monkeypatch, True, "/p.sb")
     assert cmd[:3] == [g.SANDBOX_EXEC, "-f", "/p.sb"]
-    assert "--sandbox" not in cmd
-
-
-def test_jailed_override_on_adds_flag(monkeypatch):
-    assert "--sandbox" in _cmd(monkeypatch, True, "/p.sb")
-
-
-def test_jailed_override_off_has_no_flag(monkeypatch):
-    assert "--sandbox" not in _cmd(monkeypatch, False, "/p.sb")
-
-
-def test_without_jail_default_keeps_own_sandbox(monkeypatch):
-    cmd = _cmd(monkeypatch, None, None)
-    assert cmd[0] == "/bin/agy" and g.SANDBOX_EXEC not in cmd
     assert "--sandbox" in cmd
 
 
-def test_env_parsing(monkeypatch):
-    import importlib
-    try:
-        for val, want in (("", None), ("1", True), ("yes", True), ("0", False), ("no", False)):
-            monkeypatch.setenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", val)
-            importlib.reload(g)
-            assert g.AGY_SANDBOX_FLAG is want, val
-    finally:
-        monkeypatch.delenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", raising=False)
-        importlib.reload(g)
+def test_jailed_opt_in_drops_flag(monkeypatch):
+    cmd = _cmd(monkeypatch, False, "/p.sb")
+    assert "--sandbox" not in cmd and cmd[0] == g.SANDBOX_EXEC
+
+
+def test_no_jail_keeps_own_sandbox(monkeypatch):
+    cmd = _cmd(monkeypatch, True, None)
+    assert cmd[0] == "/bin/agy" and g.SANDBOX_EXEC not in cmd and "--sandbox" in cmd
+
+
+def test_no_jail_and_flag_off_is_refused(monkeypatch):
+    with pytest.raises(ValueError):
+        _cmd(monkeypatch, False, None)
