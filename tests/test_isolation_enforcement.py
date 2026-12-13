@@ -372,7 +372,10 @@ async def test_cancel_reaps_process_before_runner_exits(backend, tmp_path, monke
 
     if backend == 'codex':
         monkeypatch.setattr(server, 'CODEX_BIN', str(executable))
-        run = server._run_codex_job('test', 'fake', 'low', str(tmp_path), 'read-only',
+        # tmp_path itself overlaps the session state dir, which the pre-spawn workdir check refuses.
+        work = tmp_path / 'work'
+        work.mkdir()
+        run = server._run_codex_job('test', 'fake', 'low', str(work.resolve()), 'read-only',
                                     60, on_proc=on_proc)
     else:
         monkeypatch.setattr(gemini_jobs, '_build_cmd', lambda *args: [str(executable)])

@@ -3891,13 +3891,6 @@ async def _run_codex_job(
     called right after spawn so a job manager can kill the process group on cancel.
     Each run gets its own SQLITE_HOME under the state dir (the shared login stays in
     CODEX_HOME) to avoid SQLite contention between parallel agents."""
-    real = os.path.realpath(workdir_abs)
-    werr = _codex_workdir_error(real) if os.path.isdir(real) else {"success": False, "error": "workdir no existe"}
-    if werr is None and real != workdir_abs:
-        werr = {"success": False, "error": "workdir changed since submit"}
-    if werr is not None:
-        werr.setdefault("failure_kind", "workdir_forbidden")
-        return werr
     sqlite_home = ""
     try:
         sqlite_home = str(enforce_isolation(_codex_state_dir() / "sqlite" / (job_id or f"run-{uuid.uuid4().hex[:12]}")))
@@ -3906,6 +3899,14 @@ async def _run_codex_job(
         return {"success": False, "error": f"no se pudo crear el CODEX_SQLITE_HOME del job: {redacted_exception(e)}",
                 "failure_kind": "infra"}
     try:
+        # After the isolation checks above (IsolationViolation must come first), before any spawn.
+        real = os.path.realpath(workdir_abs)
+        werr = _codex_workdir_error(real) if os.path.isdir(real) else {"success": False, "error": "workdir no existe"}
+        if werr is None and real != workdir_abs:
+            werr = {"success": False, "error": "workdir changed since submit"}
+        if werr is not None:
+            werr.setdefault("failure_kind", "workdir_forbidden")
+            return werr
         return await _run_codex_core(task, model, effort, workdir_abs, sandbox, timeout_s,
                                      on_proc, pass_fds, sqlite_home, on_activity)
     finally:
