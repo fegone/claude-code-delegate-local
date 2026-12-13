@@ -3484,6 +3484,15 @@ async def _codex_version_error(model: str) -> str | None:
 CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 
 
+CODEX_HOST_PROFILE = "delegate-host"
+
+
+def _codex_host_filesystem(sandbox: str) -> str:
+    """Inline TOML for the host permission profile: the workdir only, plus a minimal platform read set."""
+    access = "write" if sandbox == "workspace-write" else "read"
+    return '{":minimal"="read", ":project_roots"={"."="%s"}}' % access
+
+
 def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
                task: str, effort: str = "", sqlite_home: str = "") -> list[str]:
     """Build the `codex exec` argv. The task is always last, after the "--" terminator.
@@ -3494,19 +3503,28 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
     - --json: JSONL events on stdout, so the session/thread id can be recorded."""
     if effort not in CODEX_EFFORTS:
         raise ValueError(f"effort inválido: {effort!r}")
+    # Host profile (DELEGATE_ALLOWED_ROOT set): the stock "read-only" sandbox can still READ the whole
+    # disk, so use a permission profile that reads and writes only inside the workdir (plus the
+    # platform minimum a shell needs). Measured 2026-12-12: reads outside the workdir fail.
+    confined = os.getenv("DELEGATE_ALLOWED_ROOT") is not None and sandbox in ("read-only", "workspace-write")
     cmd = [
         CODEX_BIN, "exec",
         "-m", model,
         "-C", workdir_abs,
-        "-s", sandbox,
+        *(["-c", f'default_permissions="{CODEX_HOST_PROFILE}"',
+           "-c", f"permissions.{CODEX_HOST_PROFILE}.filesystem={_codex_host_filesystem(sandbox)}"]
+          if confined else ["-s", sandbox]),
         "--skip-git-repo-check",
         "--json",
         "-o", out_file,
         "-c", 'forced_login_method="chatgpt"',
     ]
     if not delegate_policy.nested_allowed():
+        # "apps" and "plugins" would load the ChatGPT account's connectors (GitHub, finance, ...) into the worker.
         cmd += ["--ignore-user-config", "--disable", "hooks", "--disable", "skill_mcp_dependency_install",
-                "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}']
+                "--disable", "apps", "--disable", "plugins",
+                "-c", 'mcp_servers.claude-delegate-local={command="/usr/bin/false",enabled=false}',
+                "-c", 'mcp_servers.delegate-local={command="/usr/bin/false",enabled=false}']
     if sqlite_home:
         cmd += ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
     if effort:
@@ -3691,6 +3709,31 @@ def _codex_prompt(task: str, workdir: str, preset: str | None, context_file: str
     return task
 
 
+def _codex_workdir_error(real: str) -> dict | None:
+    """Denylist and DELEGATE_ALLOWED_ROOT checks on an already-resolved workdir. Run at submit and again
+    right before spawn (a directory can be swapped for a symlink while the job waits)."""
+    if workdir_forbidden(real, (CODEX_STATE_DIR,)):
+        return {"success": False, "failure_kind": "workdir_forbidden",
+                "error": "workdir sensible: overlaps a protected job-state directory"}
+    home = os.path.realpath(os.path.expanduser("~"))
+    if real in ("/", home) or any(
+        real == p or real.startswith(p + os.sep)
+        for p in _codex_denied_dirs(home)
+    ):
+        return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}
+    root_env = os.getenv("DELEGATE_ALLOWED_ROOT")
+    if root_env is not None:
+        # Host profile: same confinement as validate_claude_workdir (realpath on both sides).
+        try:
+            allowed = pathlib.Path(root_env)
+            if not allowed.is_absolute() or not pathlib.Path(real).is_relative_to(allowed.resolve(strict=True)):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError):
+            return {"success": False, "failure_kind": "workdir_forbidden",
+                    "error": "Codex workdir is outside DELEGATE_ALLOWED_ROOT"}
+    return None
+
+
 async def _validate_codex_request(
     task: str, workdir: str, model: str, effort: str, sandbox: str, *, why: str | None = None,
 ) -> tuple[dict | None, tuple[str, str, str]]:
@@ -3713,17 +3756,16 @@ async def _validate_codex_request(
     if not os.path.isdir(workdir_abs):
         return {"success": False, "error": f"workdir no existe: {workdir_abs}"}, norm
     real = os.path.realpath(workdir_abs)
-    if workdir_forbidden(real, (CODEX_STATE_DIR,)):
-        return {"success": False, "failure_kind": "workdir_forbidden",
-                "error": "workdir sensible: overlaps a protected job-state directory"}, norm
-    home = os.path.realpath(os.path.expanduser("~"))
-    if real in ("/", home) or any(
-        real == p or real.startswith(p + os.sep)
-        for p in _codex_denied_dirs(home)
-    ):
-        return {"success": False, "error": f"workdir demasiado amplio o sensible: {real}"}, norm
+    norm = (model, effort, real)  # callers spawn in the resolved path; _run_codex_job re-checks it
+    werr = _codex_workdir_error(real)
+    if werr:
+        return werr, norm
+    root_env = os.getenv("DELEGATE_ALLOWED_ROOT")
     if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
         return {"success": False, "error": f"sandbox inválido: {sandbox}"}, norm
+    if sandbox == "danger-full-access" and root_env is not None:
+        return {"success": False, "failure_kind": "sandbox_forbidden",
+                "error": "sandbox 'danger-full-access' is refused while DELEGATE_ALLOWED_ROOT is set"}, norm
     if sandbox == "danger-full-access" and not CODEX_ALLOW_DANGER:
         return {
             "success": False,
@@ -3857,6 +3899,14 @@ async def _run_codex_job(
         return {"success": False, "error": f"no se pudo crear el CODEX_SQLITE_HOME del job: {redacted_exception(e)}",
                 "failure_kind": "infra"}
     try:
+        # After the isolation checks above (IsolationViolation must come first), before any spawn.
+        real = os.path.realpath(workdir_abs)
+        werr = _codex_workdir_error(real) if os.path.isdir(real) else {"success": False, "error": "workdir no existe"}
+        if werr is None and real != workdir_abs:
+            werr = {"success": False, "error": "workdir changed since submit"}
+        if werr is not None:
+            werr.setdefault("failure_kind", "workdir_forbidden")
+            return werr
         return await _run_codex_core(task, model, effort, workdir_abs, sandbox, timeout_s,
                                      on_proc, pass_fds, sqlite_home, on_activity)
     finally:

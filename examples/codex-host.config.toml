@@ -1,7 +1,10 @@
 # Install as $CODEX_HOME/codex-host.config.toml and select --profile codex-host.
-sandbox_mode = "workspace-write"
 approval_policy = "on-request"
+# Permission profile instead of sandbox_mode: the stock workspace-write sandbox can read the whole disk.
+default_permissions = "delegate-host"
 
+[permissions.delegate-host]
+filesystem = { ":minimal" = "read", ":project_roots" = { "." = "write" } }
 [mcp_servers.delegate-local]
 command = "uv"
 args = ["run", "--directory", "<repo>", "python", "server.py"]
@@ -9,7 +12,10 @@ env_vars = [
   "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
   "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
   "DELEGATE_ALLOWED_ROOT", "DELEGATE_CHAIN_BUDGET",
+  # phase B: the Codex worker uses this login and state dir, never the default ~/.codex
+  "CODEX_HOME", "DELEGATE_CODEX_STATE_DIR",
 ]
 startup_timeout_sec = 60
 tool_timeout_sec = 3600
-enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude"]
+enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude",
+  "submit_codex", "poll_codex", "cancel_codex"]
