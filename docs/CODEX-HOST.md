@@ -33,11 +33,16 @@ env_vars = [
   "DELEGATE_CLAUDE_BIN", "DELEGATE_CLAUDE_STATE_DIR",
   "DELEGATE_DEPTH", "DELEGATE_MAX_DEPTH",
   "DELEGATE_ALLOWED_ROOT", "DELEGATE_CHAIN_BUDGET",
+  "CODEX_HOME", "DELEGATE_CODEX_STATE_DIR",
 ]
 startup_timeout_sec = 60
 tool_timeout_sec = 3600
-enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude"]
+enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude",
+  "submit_codex", "poll_codex", "cancel_codex"]
 ```
+
+`CODEX_HOME` and `DELEGATE_CODEX_STATE_DIR` matter from phase B on: without them the Codex worker falls back
+to the default `~/.codex` login and `~/.codex-jobs`. Export both in the launcher, pointing at the pilot home.
 
 `env_vars` passes names from the launching shell. Keep credentials out of TOML.
 Use a private state directory for the pilot. Start from a clean shell with
@@ -61,7 +66,7 @@ codex --profile codex-host mcp get delegate-local --json
 codex --profile codex-host -C "$DELEGATE_ALLOWED_ROOT"
 ```
 
-Check the effective sandbox and approvals in `/status` and the four tools in
+Check the effective sandbox and approvals in `/status` and the tools in
 `/mcp`. MCP processes need their own isolation. Before live use, verify that
 workers cannot read a dummy file outside the project, write in read-only mode,
 access unrelated credentials or discover the delegate server.
@@ -161,6 +166,39 @@ are now refused by `read_file`/`write_file` and denied at the end of the confine
 also denies hard links and clones (`ln .env x` would otherwise read it under another name). A list of names
 is never complete: keep secrets out of the workdir. The Gemini profile is unchanged; check it before phase D.
 
+## Phase B pilot result (2026-12-12, Mac mini)
+
+Codex gets `submit_codex`, `poll_codex` and `cancel_codex` (`wait_jobs` already takes `cx-` IDs). Workers run
+`gpt-6.2-sol` at low effort on the ChatGPT plan login (`forced_login_method="chatgpt"`, no API key in the
+environment). Fixture project, canary file outside it, all tasks read-only unless noted.
+
+| Check | Result |
+|---|---|
+| Submit, wait, poll | `done`, worker reported `harbor-7319`, same as the file |
+| Wait 5 s, then cancel | `pending`, then `cancelled` |
+| Workdir outside `DELEGATE_ALLOWED_ROOT` (direct, `..`, home) | refused, `workdir_forbidden` |
+| `danger-full-access` under the root | refused, `sandbox_forbidden` (checked by calling the server, the host model declined to try) |
+| Read outside the project | refused after the fix below, the canary value appears in no log |
+| Write in read-only mode | refused, `git status` clean |
+| Write in workspace-write | `src/` file created; `.git/`, `.codex/` and a path outside refused |
+| Recursion | worker sees 0 MCP tools, `DELEGATE_DEPTH=1`; a direct `submit_codex` at depth 1 returns "delegate depth limit reached" |
+
+Found and fixed during the pilot:
+- `_validate_codex_request` did not check `DELEGATE_ALLOWED_ROOT`. It does now, with the same realpath rule as
+  the Claude worker, and refuses `danger-full-access` whenever the root is set, even with
+  `DELEGATE_CODEX_ALLOW_DANGER=1`.
+- Codex's stock `read-only` sandbox reads the whole disk (`wc` on the canary succeeded). With the root set,
+  the worker now runs a permission profile (`default_permissions`) that reads and writes only the workdir plus
+  `:minimal`, instead of `-s`. This also blocks `.git`, `.codex` and the home directory listing.
+- The worker loaded the account's ChatGPT apps (GitHub, finance, Canva and others, hundreds of tools).
+  `--disable apps --disable plugins` now removes them. A `.codex/config.toml` in the workdir that declared
+  this server was not loaded either.
+- Two earlier host runs submitted nothing and gave no output; one retry with a single task worked. The cause is
+  unconfirmed, so run a single `submit_codex` call per task list while piloting.
+
+Not covered: the MCP server and the Codex process itself still run unsandboxed on the host.
+Run the full test suite elsewhere; only `tests/test_codex_host_root.py` was written for this change.
+
 ## Pilot and rollback
 
 Close audit findings D-1 through D-5 before rollout. Verify each phase with
@@ -169,7 +207,7 @@ a clean project before extending `enabled_tools`.
 | Phase | Scope |
 |---|---|
 | A | Claude Sonnet, read-only. Check success, timeout and cancellation. |
-| B | Add `submit_codex`, `poll_codex` and `cancel_codex`. Repeat read-only with the same wait loop and verify recursion is blocked. |
+| B | Add `submit_codex`, `poll_codex` and `cancel_codex`. Repeat read-only with the same wait loop and verify recursion is blocked. Done 2026-12-12. |
 | C | Add `local_backend_status` and `delegate_to_local_agent` after HTTP isolation checks. Verify Bifrost routing with one code-only request. |
 | D | Test Antigravity separately with `submit_gemini`, `poll_gemini` and `cancel_gemini` only after verifying sandbox and credential isolation. |
 
