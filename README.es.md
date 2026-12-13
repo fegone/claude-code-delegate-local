@@ -130,7 +130,7 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_CODEX_QUOTA_WARN`, `DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT`, `DELEGATE_CODEX_QUOTA_REFUSE_PCT` | 65 / 70 / sin configurar | Umbrales de uso semanal para avisos, reducción de esfuerzo y rechazo de solicitudes. |
 | `DELEGATE_CODEX_ALLOW_DANGER`, `DELEGATE_CODEX_STDOUT_CAP` | 0 / 512 KiB | Habilita `danger-full-access` y fija el tamaño del búfer de salida estándar. |
 | `DELEGATE_AGY_BIN` | Sin configurar | Ruta opcional a la CLI de Antigravity. |
-| `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Habilitación requerida para Antigravity y control de su opción `--sandbox`. El aislamiento externo sigue activo. |
+| `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Habilitación requerida para Antigravity y control de su opción `--sandbox`, apagada por defecto dentro de nuestro aislamiento (un Seatbelt anidado no se puede aplicar y rompe la shell; `1` la fuerza). El aislamiento externo siempre está activo. |
 | `DELEGATE_GEMINI_STATE_DIR` | `~/.gemini-jobs` | Estado de tareas de Antigravity. |
 | `DELEGATE_GEMINI_MAX_CONCURRENT`, `DELEGATE_GEMINI_MAX_QUEUE` | 4 / 32 | Límites de concurrencia y cola de Antigravity por servidor. |
 | `DELEGATE_DSH_LAUNCHER` | Sin configurar | Ruta al lanzador. Es obligatoria para usar las herramientas dsh. |

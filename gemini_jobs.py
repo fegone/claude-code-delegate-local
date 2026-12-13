@@ -694,15 +694,29 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, all
                      "read_only": read_only}
 
 
-AGY_SANDBOX_FLAG = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "1").lower() in ("1", "true", "yes")
+# agy's own `--sandbox` makes it wrap every shell command in a nested Seatbelt profile. macOS refuses
+# sandbox_apply() inside a process that is already under a profile with any deny rule, and ours has many
+# ((deny file-write*), secret names, links). Measured 2026-12-12: with the flag, every shell command fails
+# with `sandbox-exec: sandbox_apply: Operation not permitted` (rc 71) and never runs; without it the shell
+# works and every jail denial still holds. So inside our jail the flag is OFF by default and the outer
+# Seatbelt profile is the boundary. DELEGATE_GEMINI_AGY_SANDBOX_FLAG=1 forces it on (the shell then breaks),
+# =0 forces it off. Unset means: on only when agy is not run inside our jail.
+_AGY_SANDBOX_ENV = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "").strip().lower()
+AGY_SANDBOX_FLAG: bool | None = (True if _AGY_SANDBOX_ENV in ("1", "true", "yes")
+                                 else False if _AGY_SANDBOX_ENV in ("0", "false", "no") else None)
 
 
-def _build_cmd(binary: str, model: str, timeout_s: int, profile_path: str) -> list[str]:
-    cmd = [SANDBOX_EXEC, "-f", profile_path, binary, "--model", model,
+def _build_cmd(binary: str, model: str, timeout_s: int, profile_path: str | None) -> list[str]:
+    """agy argv. A profile path means agy runs inside our Seatbelt jail; without one (no jail) agy keeps its
+    own --sandbox, the only isolation left, unless the override explicitly turns it off."""
+    jailed = bool(profile_path)
+    cmd = ([SANDBOX_EXEC, "-f", profile_path] if jailed else []) + [
+           binary, "--model", model,
            "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions",
            "--print-timeout", f"{timeout_s}s"]
-    if AGY_SANDBOX_FLAG:
-        cmd.append("--sandbox")  # agy's own terminal restrictions, on top of Seatbelt
+    own_sandbox = AGY_SANDBOX_FLAG if AGY_SANDBOX_FLAG is not None else not jailed
+    if own_sandbox:
+        cmd.append("--sandbox")
     return cmd
 
 

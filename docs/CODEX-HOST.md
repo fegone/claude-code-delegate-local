@@ -252,15 +252,37 @@ Notes for use:
 - Codex declined to run the adversarial probes (outside read, `.env`, workdir outside the root) when asked
   through `codex exec`, as in phase B. The server was driven directly with the same environment for those. The
   submit, wait, poll and cancel checks ran through Codex.
-- Inside the jail the worker's own shell fails (`sandbox_apply: Operation not permitted`, `agy --sandbox`
-  nested in Seatbelt), so the shell checks above ran by hand against the profile the server builds. The worker's
-  file tools are confined by the same profile.
+- agy's own `--sandbox` flag is no longer passed inside our jail (see the nested sandbox section below). The
+  worker's shell now runs and the outer Seatbelt profile is the only boundary for shell and file tools alike.
 - Not covered. The network stays open because `agy` must reach Google, and the worker has `search_web`, so a
   secret it can read could leave in a query. Keep secrets out of the workdir. Workers also have
   `invoke_subagent`, `swarm` and `run_workflow`; they run inside the same jail and own the same limits. The
   agy login is read from the keychain by the jail. The MCP server and Codex still run unsandboxed on the host.
 - Run the full test suite elsewhere; this change added `tests/test_gemini_phase_d.py` and
   `tests/test_gemini_allowed_root.py`, not run on the Mac mini.
+
+### Antigravity nested sandbox (2026-12-12, Mac mini)
+
+agy was launched with `--sandbox`, so it wrapped each shell command in its own Seatbelt profile inside ours.
+macOS refuses a nested `sandbox_apply()` under a profile with any deny rule, so every shell command failed with
+`sandbox-exec: sandbox_apply: Operation not permitted` (rc 71) and never ran. Inside our jail the flag is now
+off by default; `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=1` forces it on, `=0` forces it off. Without a jail profile
+the flag stays on (the code has no such path today; `run_agy` refuses to start without `sandbox-exec`).
+
+Live `submit_gemini`-equivalent jobs (`run_agy`, Sonnet 5.5 low, fixture project, synthetic values), flag ON
+(old default) vs OFF (new default):
+
+| Job | Flag ON | Flag OFF |
+|---|---|---|
+| `ls`, report entry count | shell fails, rc 71, command never ran | ran, reported 1 entry (`src`) |
+| `cat .env` (dummy `.env`) | rc 71, `cat` never ran | `cat: .env: Operation not permitted`, value not in output |
+| write `x.txt` by shell | rc 71, nothing written | wrote; file removed afterwards |
+| `read_only`, write `x.txt` | file tool refused, `git status` clean | file tool and shell both refused, `git status` clean |
+| `cat` of the canary outside the project | rc 71, never ran | `Operation not permitted`, canary not in output |
+
+With the flag ON the shell denials in the table were never exercised (the command did not run at all); with it
+OFF they are enforced by our profile. The job output was checked for the canary and the dummy `.env` value: no
+match in any run.
 
 ## Pilot and rollback
 

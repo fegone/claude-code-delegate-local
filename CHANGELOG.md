@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-12. agy shell works inside the jail)
+
+agy is no longer launched with its own `--sandbox` inside our Seatbelt jail: a nested `sandbox_apply()` is refused by macOS under a profile with deny rules, so every agy shell command failed with rc 71. `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=1` forces the flag back on. Measured table in `docs/CODEX-HOST.md`.
+
 ### Changed (2026-12-11. Codex `astra` alias now resolves to `gpt-6.3-astra`)
 
 Added `gpt-6.3-astra` to the plan catalog with alias `6.3-astra`; `astra` moves to it and `gpt-6.2-astra` stays as `6.2-astra`. `gpt-6.3-*` requires codex-cli >= 0.177 (0.172.0 did not list it). Tested through the ChatGPT plan with codex-cli 0.177.1, including the three `-c` keys the server passes, after 0.175 restricted `-c` to legacy keys.
