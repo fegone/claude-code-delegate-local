@@ -258,9 +258,12 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     L.append(")")
     for m in DENIED_MACH:
         L.append(f'(deny mach-lookup (global-name "{m}"))')
-    L += ["(deny process-info* (target others))", "(deny mach-priv-task-port)"]
+    # Security 2026-12-12 M: with agy's shell enabled the worker could read the user's clipboard (pbpaste) and
+    # signal the user's processes (kill -0 on the parent). Same rules as the HTTP agent shell.
+    L += ["(deny process-info* (target others))", "(deny mach-priv-task-port)",
+          '(deny mach-lookup (global-name "com.apple.pasteboard.1"))', "(deny signal (target others))"]
     if shell:
-        L += ["(deny network*)", "(deny mach-lookup)", "(deny signal (target others))",
+        L += ["(deny network*)", "(deny mach-lookup)",
               '(deny process-exec (literal "/usr/bin/security"))']
     # Security 2026-12-11 H1: credential stores stay closed even if the workdir allow above
     # matched them (Seatbelt compares paths case-insensitively, so ~/.SSH == ~/.ssh). Last rule
@@ -694,11 +697,30 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, all
                      "read_only": read_only}
 
 
-AGY_SANDBOX_FLAG = os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG", "1").lower() in ("1", "true", "yes")
+# agy's own `--sandbox` makes it wrap every shell command in a nested Seatbelt profile. macOS refuses
+# sandbox_apply() inside a process that is already under a profile with any deny rule, and ours has many, so
+# with the flag every agy shell command fails with `sandbox-exec: sandbox_apply: Operation not permitted`
+# (rc 71) and never runs. That is the SAFE default: the worker has file tools only, confined by our profile.
+# Turning the flag off (DELEGATE_GEMINI_AGY_SANDBOX_FLAG=0) makes the shell work, but then the worker can run
+# `/usr/bin/security find-generic-password -w` and read the user's keychain items: agy itself needs that
+# binary and the keychain files to sign in (measured 2026-12-12: with either denied, agy fails to
+# authenticate), and the shell's children share the profile. Seatbelt cannot allow an exec for agy but not for
+# its children, and the network is open. Explicit opt-in only, never with real secrets in the login keychain.
+def parse_sandbox_flag(raw: str | None) -> bool:
+    """True (keep agy's own --sandbox, shell broken, safe) unless explicitly set to 0/false/no."""
+    return (raw or "").strip().lower() not in ("0", "false", "no")
 
 
-def _build_cmd(binary: str, model: str, timeout_s: int, profile_path: str) -> list[str]:
-    cmd = [SANDBOX_EXEC, "-f", profile_path, binary, "--model", model,
+AGY_SANDBOX_FLAG = parse_sandbox_flag(os.getenv("DELEGATE_GEMINI_AGY_SANDBOX_FLAG"))
+
+
+def _build_cmd(binary: str, model: str, timeout_s: int, profile_path: str | None) -> list[str]:
+    """agy argv. Without a jail profile there is no isolation at all, so agy keeps its own --sandbox and
+    turning it off is refused."""
+    if not profile_path and not AGY_SANDBOX_FLAG:
+        raise ValueError("refusing to run agy with neither the Seatbelt jail nor its own --sandbox")
+    cmd = ([SANDBOX_EXEC, "-f", profile_path] if profile_path else []) + [
+           binary, "--model", model,
            "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions",
            "--print-timeout", f"{timeout_s}s"]
     if AGY_SANDBOX_FLAG:

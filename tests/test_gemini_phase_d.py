@@ -175,3 +175,11 @@ async def test_submit_carries_read_only_to_the_run(tmp_path, monkeypatch):
     await asyncio.wait_for(jobs.rt[jid]["done"].wait(), 2)
     assert seen["read_only"] is True
     assert jobs.jobs[jid]["read_only"] is True
+
+
+def test_agy_profile_denies_clipboard_and_signals(tmp_path):
+    prof = _profile(tmp_path)
+    assert '(deny mach-lookup (global-name "com.apple.pasteboard.1"))' in prof
+    assert "(deny signal (target others))" in prof
+    # both must come after the blanket (allow default)
+    assert prof.index("(allow default)") < prof.index("com.apple.pasteboard.1")

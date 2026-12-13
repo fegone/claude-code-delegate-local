@@ -130,7 +130,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_CODEX_QUOTA_WARN`, `DELEGATE_CODEX_QUOTA_DOWNGRADE_PCT`, `DELEGATE_CODEX_QUOTA_REFUSE_PCT` | 65 / 70 / unset | Weekly usage thresholds for warnings, lowering effort, and refusing new requests. |
 | `DELEGATE_CODEX_ALLOW_DANGER`, `DELEGATE_CODEX_STDOUT_CAP` | 0 / 512 KiB | Opt in to `danger-full-access` and set the stdout buffer limit. |
 | `DELEGATE_AGY_BIN` | Unset | Optional path to the Antigravity CLI. |
-| `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Required opt-in for Antigravity and toggle for its own `--sandbox` flag. The outer jail remains active. |
+| `DELEGATE_GEMINI_ALLOW_DANGER`, `DELEGATE_GEMINI_AGY_SANDBOX_FLAG` | 0 / 1 | Required opt-in for Antigravity, and its own `--sandbox` flag (default on, which breaks agy's shell). `0` makes the shell work but lets the worker read keychain items through `/usr/bin/security`; see docs/CODEX-HOST.md. The outer jail is always active. |
 | `DELEGATE_GEMINI_STATE_DIR` | `~/.gemini-jobs` | Antigravity job state. |
 | `DELEGATE_GEMINI_MAX_CONCURRENT`, `DELEGATE_GEMINI_MAX_QUEUE` | 4 / 32 | Antigravity concurrency and queue limits per server. |
 | `DELEGATE_DSH_LAUNCHER` | Unset | Path to the launcher. Required to use the dsh tools. |

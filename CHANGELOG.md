@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-12. agy jail: clipboard and signals denied, shell stays opt-in)
+
+The agy jail now denies the clipboard (`pbpaste`) and signals to other processes. agy keeps its own `--sandbox` by default (its shell fails, rc 71, nested Seatbelt); `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=0` makes the shell work but exposes login keychain items via `/usr/bin/security`, which agy needs to sign in. `_build_cmd` refuses flag-off without a jail. Measurements in `docs/CODEX-HOST.md`.
+
 ### Changed (2026-12-11. Codex `astra` alias now resolves to `gpt-6.3-astra`)
 
 Added `gpt-6.3-astra` to the plan catalog with alias `6.3-astra`; `astra` moves to it and `gpt-6.2-astra` stays as `6.2-astra`. `gpt-6.3-*` requires codex-cli >= 0.177 (0.172.0 did not list it). Tested through the ChatGPT plan with codex-cli 0.177.1, including the three `-c` keys the server passes, after 0.175 restricted `-c` to legacy keys.
