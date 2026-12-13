@@ -258,9 +258,12 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     L.append(")")
     for m in DENIED_MACH:
         L.append(f'(deny mach-lookup (global-name "{m}"))')
-    L += ["(deny process-info* (target others))", "(deny mach-priv-task-port)"]
+    # Security 2026-12-12 M: with agy's shell enabled the worker could read the user's clipboard (pbpaste) and
+    # signal the user's processes (kill -0 on the parent). Same rules as the HTTP agent shell.
+    L += ["(deny process-info* (target others))", "(deny mach-priv-task-port)",
+          '(deny mach-lookup (global-name "com.apple.pasteboard.1"))', "(deny signal (target others))"]
     if shell:
-        L += ["(deny network*)", "(deny mach-lookup)", "(deny signal (target others))",
+        L += ["(deny network*)", "(deny mach-lookup)",
               '(deny process-exec (literal "/usr/bin/security"))']
     # Security 2026-12-11 H1: credential stores stay closed even if the workdir allow above
     # matched them (Seatbelt compares paths case-insensitively, so ~/.SSH == ~/.ssh). Last rule
