@@ -22,3 +22,7 @@ tool_timeout_sec = 3600
 enabled_tools = ["submit_claude", "wait_jobs", "poll_claude", "cancel_claude",
   "submit_codex", "poll_codex", "cancel_codex",
   "submit_gemini", "poll_gemini", "cancel_gemini"]
+
+# The host delegates through the delegate MCP only, never native subagents (they cost ~37% of exec tokens).
+[agents]
+enabled = false
