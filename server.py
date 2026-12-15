@@ -556,6 +556,7 @@ def _provider_max_tokens_cap(model: str) -> int | None:
 MODEL_BUDGET_POLICY = {
     "qwen-3-8-max-think": 131_072,   # razona alto; cap del provider = 131072
     "qwen-3-8-max": 131_072,
+    "qwen-3-8-max-high": 131_072,    # razona alto; mismo cap que -think
     "glm-coding-plan-max": 131_072,  # budget de thinking 64K
     "glm-coding-plan-think": 65_536,  # budget de thinking 16K
     "glm-coding-plan": 65_536,
@@ -563,6 +564,9 @@ MODEL_BUDGET_POLICY = {
     # thinking.type "enabled"), and its budget is 16K. Left on the default it
     # can spend the whole allowance reasoning and return an EMPTY response.
     "glm-5-3-flash": 65_536,
+    "glm-5-3-flash-low": 65_536,     # presupuesto 1k
+    "glm-5-3-flash-medium": 65_536,  # presupuesto 4k
+    "glm-5-3-flash-high": 65_536,    # presupuesto 16k
     "deepseek-v4-flash": 150_000,
     "deepseek-v4-flash-max": 150_000,
     # MiMo reasons by default ("thinking" enabled) and caps output at 131072.
@@ -791,13 +795,25 @@ RUN_BASH_MAX = int(os.getenv("DELEGATE_RUN_BASH_MAX", "1800"))
 
 # Coincidencia exacta con el nombre que se transmite. Los prefijos de presupuesto
 # y las cadenas de failover no conceden acceso a ningún carril de Bifrost.
+# Niveles de razonamiento (2026-12-14): 16 alias `<modelo>-<nivel>`, los nombres viejos siguen
+# como sinónimos. Solo existe el nivel que el backend soporta de verdad.
+BIFROST_LOCAL_LEVEL_ALIASES = frozenset(
+    f"local-qwen-3-8{kind}-{level}"
+    for kind in ("", "-abliterated")
+    for level in ("off", "low", "medium", "xhigh")
+)
+BIFROST_CODE_LEVEL_ALIASES = frozenset({
+    "deepseek-v4-flash-off", "deepseek-v4-flash-high",
+    "qwen-3-8-max-high", "qwen-3-8-max-off", "mimo-pro-off",
+    "glm-5-3-flash-low", "glm-5-3-flash-medium", "glm-5-3-flash-high",
+})
 BIFROST_LOCAL_ALIASES = frozenset({
     "local-qwen-3-6-35b", "ornith", "ornith-2-3-0-36b", "neola-soap",
-})
+}) | BIFROST_LOCAL_LEVEL_ALIASES
 BIFROST_CODE_ALIASES = frozenset({
     "glm-5-3-flash", "qwen-3-8-max", "qwen-3-8-max-think",
     "deepseek-v4-flash", "deepseek-v4-flash-max", "minimax-m3",
-})
+}) | BIFROST_CODE_LEVEL_ALIASES
 
 
 def _is_local_backend(model: str | None) -> bool:
