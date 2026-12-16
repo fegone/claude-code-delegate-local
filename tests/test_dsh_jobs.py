@@ -17,7 +17,7 @@ a = sys.argv[1:]
 g = lambda k: a[a.index(k) + 1]
 task = open(g("--task-file")).read()
 kv = dict(p.split("=", 1) for p in task.split(";") if "=" in p)
-open(os.environ.get("STUB_LOG", os.devnull), "a").write(g("--model") + " " + g("--cwd") + "\\n")
+open(os.environ.get("STUB_LOG", os.devnull), "a").write(g("--model") + " " + g("--cwd") + (" ro=" + g("--ro-venv") if "--ro-venv" in a else "") + "\\n")
 out = g("--out-dir"); os.makedirs(out, exist_ok=True)
 if kv.get("detach") == "1":
     child = os.fork()
@@ -578,3 +578,45 @@ async def test_submit_tag_reuse_across_calls(env, monkeypatch, age):
             'error': "tag 'batch' was used in the last 10 minutes; pick a unique tag",
         }]
         assert set(jobs.jobs) == ids
+
+
+def _venv(root, name):
+    v = root / name
+    (v / "bin").mkdir(parents=True)
+    (v / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    return v
+
+
+async def test_submit_passes_ro_venv_to_launcher(env, monkeypatch):
+    root = env / "venvs"
+    v = _venv(root, "pipeline")
+    monkeypatch.setenv("DELEGATE_DSH_VENV_ROOT", str(root))
+    wd = workdir(env / "rv")
+    result = await dsh_jobs.JOBS.submit([T(wd, "ok", ro_venv="pipeline")])
+    jid = result["jobs"][0]["id"]
+    view = await wait_status(dsh_jobs.JOBS, jid, {"done"})
+    real = os.path.realpath(str(v))
+    assert view["ro_venv"] == real
+    assert f" ro={real}" in (env / "log.txt").read_text()
+
+
+async def test_submit_without_ro_venv_passes_no_flag(env):
+    wd = workdir(env / "norv")
+    jid = (await dsh_jobs.JOBS.submit([T(wd, "ok")]))["jobs"][0]["id"]
+    await wait_status(dsh_jobs.JOBS, jid, {"done"})
+    assert " ro=" not in (env / "log.txt").read_text()
+
+
+@pytest.mark.parametrize("name", ["../pipeline", "/abs", "", "-x", "a/b", 7, None, "missing", "link", "plain"])
+async def test_submit_rejects_bad_ro_venv_atomically(env, monkeypatch, name):
+    root = env / "venvs"
+    target = _venv(env / "elsewhere", "real")
+    root.mkdir()
+    (root / "link").symlink_to(target)
+    (root / "plain").mkdir()
+    monkeypatch.setenv("DELEGATE_DSH_VENV_ROOT", str(root))
+    wd = workdir(env / "bad")
+    result = await dsh_jobs.JOBS.submit([T(wd, "ok"), T(wd, "ok", ro_venv=name)])
+    assert result["success"] is False
+    assert "ro_venv" in result["jobs"][1]["error"]
+    assert not dsh_jobs.JOBS.jobs

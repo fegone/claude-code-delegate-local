@@ -50,7 +50,7 @@ DENIED_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".gemin
                ".azure", ".kube", ".docker", ".password-store", ".local/share/keyrings", "Library")
 PUBLIC_FIELDS = ("id", "status", "model", "workdir", "timeout_s", "task_preview", "submitted_at",
                  "started_at", "finished_at", "pid", "error", "final_response", "project", "root",
-                 "queue_reason", "exit_code", "diff_stat", "tokens", "wall_s", "out_dir") + METADATA_FIELDS
+                 "queue_reason", "exit_code", "diff_stat", "tokens", "wall_s", "out_dir", "ro_venv") + METADATA_FIELDS
 
 
 def _env_int(name: str, default: int) -> int:
@@ -74,6 +74,10 @@ class Config:
     @property
     def max_per_project(self) -> int:
         return _env_int("DELEGATE_DSH_MAX_PER_PROJECT", 2)
+
+    @property
+    def venv_root(self) -> str:
+        return os.path.expanduser(os.getenv("DELEGATE_DSH_VENV_ROOT") or "~/.cache/neola-dsh-venvs")
 
     @property
     def max_queue(self) -> int:
@@ -220,6 +224,20 @@ def check_model(model) -> str | None:
     if model not in allowed:
         return f"modelo '{model}' no está en la allowlist dsh (permitidos: {sorted(allowed) or 'ninguno'})"
     return None
+
+
+RO_VENV_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def _ro_venv_path(name) -> tuple[str | None, str | None]:
+    """Resolve a read-only venv NAME under the venv cache; dsh-run.sh validates it again."""
+    if not isinstance(name, str) or not RO_VENV_NAME.fullmatch(name):
+        return None, "ro_venv inválido: nombre [A-Za-z0-9][A-Za-z0-9_-]* bajo ~/.cache/neola-dsh-venvs"
+    root = os.path.realpath(CFG.venv_root)
+    path = os.path.join(root, name)
+    if os.path.islink(path) or os.path.realpath(path) != path or not os.path.isfile(os.path.join(path, "pyvenv.cfg")):
+        return None, f"ro_venv inválido: {name!r} no es un venv en {root}"
+    return path, None
 
 
 def _workdir_error(real: str) -> str | None:
@@ -604,6 +622,11 @@ class DshJobs:
         plan = {"task": task, "model": t["model"], "timeout_s": timeout_s, "workdir": real}
         if "tag" in t:
             plan["tag"] = t["tag"]
+        if "ro_venv" in t:
+            venv, err = _ro_venv_path(t["ro_venv"])
+            if err:
+                return None, err
+            plan["ro_venv"] = venv
         return plan, None
 
     async def submit(self, tasks) -> dict:
@@ -666,6 +689,7 @@ class DshJobs:
                 "submitted_at": time.time(), "started_at": None, "finished_at": None,
                 "pid": None, "error": None, "final_response": None,
                 "project": p["ident"][0], "root": p["ident"][1], "queue_reason": None,
+                "ro_venv": p.get("ro_venv"),
             }
             if "tag" in p:
                 self.jobs[jid]["tag"] = p["tag"]
@@ -796,6 +820,8 @@ class DshJobs:
         cmd = [CFG.launcher, "--project", os.path.basename(j["root"]) or "dsh", "--cwd", j["workdir"],
                "--model", j["model"], "--task-file", str(task_file), "--out-dir", j["out_dir"],
                "--timeout", str(j["timeout_s"]), "--wait-timeout", str(j["timeout_s"] + 30)]
+        if j.get("ro_venv"):
+            cmd += ["--ro-venv", j["ro_venv"]]
         proc = None
         waiter_killed = False
         communication = None
