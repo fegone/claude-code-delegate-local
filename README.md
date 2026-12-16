@@ -181,7 +181,7 @@ HTTP agent shell calls always rerun. File writes and shell calls invalidate cach
 2. Run that command with Claude Code's Monitor tool or background Bash. The watcher reads local job snapshots and prints a line as each job finishes. The MCP server itself sends no completion notification.
 3. The Monitor line includes the final status, elapsed time, and result preview. Poll with `full=True` only when the preview says `[trunc]`. Use `cancel_*` to stop jobs owned by the current server. Review the work and run the project checks before integrating it.
 
-Each object includes `task` and can set `workdir` and `timeout_s`. The default workdir is `.`. Codex accepts `model`, `effort`, and `sandbox` (`workspace-write` by default). Antigravity accepts `family` and `effort`. dsh requires `model`.
+Each object includes `task` and can set `workdir` and `timeout_s`. The default workdir is `.`. Codex accepts `model`, `effort`, and `sandbox` (`workspace-write` by default). Antigravity accepts `family` and `effort`. dsh requires `model` and accepts `ro_venv`: the name of a read-only Python venv in `~/.cache/neola-dsh-venvs` (`DELEGATE_DSH_VENV_ROOT`), passed to the launcher as `--ro-venv` so tests with dependencies can run in the jail. A name with `/`, `..`, a symlink or a folder without `pyvenv.cfg` rejects the whole submission.
 
 ```bash
 delegate-wait cx-example gm-example dsh-example
