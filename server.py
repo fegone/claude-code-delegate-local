@@ -5614,7 +5614,8 @@ import dsh_jobs as _dsh_jobs
 @mcp.tool()
 async def submit_dsh(tasks: list[dict]) -> dict:
     """Queue sandboxed DeepSeek Harness jobs atomically. Start the returned watch with Monitor now.
-    Each task needs task and an allowlisted model; workdir, timeout_s and tag are optional.
+    Each task needs task and an allowlisted model; workdir, timeout_s, tag and ro_venv are optional.
+    ro_venv names a read-only venv in ~/.cache/neola-dsh-venvs mounted on PATH in the jail.
     Use separate worktrees for parallel jobs. Xiaomi/mimo aliases are blocked.
     Cloud models are for code only: no PHI/PII or real data. Use local for PHI, never bulk exports.
     """
