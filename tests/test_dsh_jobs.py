@@ -604,13 +604,13 @@ async def test_submit_passes_ro_venv_to_launcher(env, monkeypatch):
 
 async def test_submit_without_ro_venv_passes_no_flag(env):
     wd = workdir(env / "norv")
-    jid = (await dsh_jobs.JOBS.submit([T(wd, "ok")]))["jobs"][0]["id"]
+    jid = (await dsh_jobs.JOBS.submit([T(wd, "ok", ro_venv=None)]))["jobs"][0]["id"]
     view = await wait_status(dsh_jobs.JOBS, jid, {"done"})
     assert "ro_venv" not in view
     assert "--ro-venv" not in open(os.path.join(view["out_dir"], "argv.txt")).read()
 
 
-@pytest.mark.parametrize("name", ["../pipeline", "/abs", "", "-x", "a/b", 7, None, "missing", "link", "plain"])
+@pytest.mark.parametrize("name", ["../pipeline", "/abs", "", "-x", "a/b", 7, "missing", "link", "plain"])
 async def test_submit_rejects_bad_ro_venv_atomically(env, monkeypatch, name):
     root = env / "venvs"
     target = _venv(env / "elsewhere", "real")

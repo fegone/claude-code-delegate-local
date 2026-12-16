@@ -231,9 +231,9 @@ RO_VENV_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 def _ro_venv_path(name) -> tuple[str | None, str | None]:
     """Resolve a read-only venv NAME under the venv cache; dsh-run.sh validates it again."""
-    if not isinstance(name, str) or not RO_VENV_NAME.fullmatch(name):
-        return None, "ro_venv inválido: nombre [A-Za-z0-9][A-Za-z0-9_-]* bajo ~/.cache/neola-dsh-venvs"
     root = os.path.realpath(CFG.venv_root)
+    if not isinstance(name, str) or not RO_VENV_NAME.fullmatch(name):
+        return None, f"ro_venv inválido: nombre [A-Za-z0-9][A-Za-z0-9_-]* bajo {root}"
     path = os.path.join(root, name)
     if os.path.islink(path) or os.path.realpath(path) != path or not os.path.isfile(os.path.join(path, "pyvenv.cfg")):
         return None, f"ro_venv inválido: {name!r} no es un venv en {root}"
@@ -624,7 +624,7 @@ class DshJobs:
         plan = {"task": task, "model": t["model"], "timeout_s": timeout_s, "workdir": real}
         if "tag" in t:
             plan["tag"] = t["tag"]
-        if "ro_venv" in t:
+        if t.get("ro_venv") is not None:
             venv, err = _ro_venv_path(t["ro_venv"])
             if err:
                 return None, err
