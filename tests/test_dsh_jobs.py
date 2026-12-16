@@ -17,8 +17,9 @@ a = sys.argv[1:]
 g = lambda k: a[a.index(k) + 1]
 task = open(g("--task-file")).read()
 kv = dict(p.split("=", 1) for p in task.split(";") if "=" in p)
-open(os.environ.get("STUB_LOG", os.devnull), "a").write(g("--model") + " " + g("--cwd") + (" ro=" + g("--ro-venv") if "--ro-venv" in a else "") + "\\n")
+open(os.environ.get("STUB_LOG", os.devnull), "a").write(g("--model") + " " + g("--cwd") + "\\n")
 out = g("--out-dir"); os.makedirs(out, exist_ok=True)
+open(out + "/argv.txt", "w").write("\\n".join(a))
 if kv.get("detach") == "1":
     child = os.fork()
     if child:
@@ -597,14 +598,16 @@ async def test_submit_passes_ro_venv_to_launcher(env, monkeypatch):
     view = await wait_status(dsh_jobs.JOBS, jid, {"done"})
     real = os.path.realpath(str(v))
     assert view["ro_venv"] == real
-    assert f" ro={real}" in (env / "log.txt").read_text()
+    argv = open(os.path.join(view["out_dir"], "argv.txt")).read().split("\n")
+    assert argv[argv.index("--ro-venv") + 1] == real
 
 
 async def test_submit_without_ro_venv_passes_no_flag(env):
     wd = workdir(env / "norv")
     jid = (await dsh_jobs.JOBS.submit([T(wd, "ok")]))["jobs"][0]["id"]
-    await wait_status(dsh_jobs.JOBS, jid, {"done"})
-    assert " ro=" not in (env / "log.txt").read_text()
+    view = await wait_status(dsh_jobs.JOBS, jid, {"done"})
+    assert "ro_venv" not in view
+    assert "--ro-venv" not in open(os.path.join(view["out_dir"], "argv.txt")).read()
 
 
 @pytest.mark.parametrize("name", ["../pipeline", "/abs", "", "-x", "a/b", 7, None, "missing", "link", "plain"])

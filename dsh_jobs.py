@@ -584,6 +584,8 @@ class DshJobs:
         now = time.time()
         v = {k: j.get(k) for k in ("id", "status", "model", "workdir", "task_preview", "error",
                                     "exit_code", "diff_stat", "tokens", "wall_s", "out_dir")}
+        if j.get("ro_venv"):
+            v["ro_venv"] = j["ro_venv"]
         st = j.get("started_at")
         if st:
             v["elapsed_s"] = round((j.get("finished_at") or now) - st, 1)
