@@ -26,7 +26,11 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
+packages = ["guards.node", "guards.python"]
 py-modules = [
-    "delegate_wait", "delegate_wait_jobs", "delegate_state", "delegate_policy",
+    "delegate_wait", "delegate_wait_jobs", "delegate_state", "delegate_policy", "mini_suite_guard",
     "server", "claude_jobs", "gemini_jobs", "dsh_jobs", "process_group",
 ]
+
+[tool.setuptools.package-data]
+"guards.node" = ["*.cjs"]

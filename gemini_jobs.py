@@ -34,6 +34,7 @@ import uuid
 from collections import deque
 
 import delegate_policy
+import mini_suite_guard
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, state_directories, METADATA_FIELDS, TERMINAL, metadata, persist_failed, remote_jobs, read_json, tag_recently_used, valid_tag, watch_fields, sanitize_snapshot
 from process_group import start_managed_process
 
@@ -172,6 +173,7 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     keychains = () if shell else (os.path.join(home, "Library", "Keychains"),)
     ah = os.path.realpath(agy_home) if agy_home else None
     launcher = os.path.realpath(agy_binary) if agy_binary else None
+    guard_dir = str(mini_suite_guard.GUARDS_DIR) if mini_suite_guard.enabled() else None
     L = ["(version 1)", "(allow default)", "; delegate-local gemini jail. Generated per run.",
          "(deny file-write*)", "(allow file-write*"]
     for p in (*(() if read_only else (wd, *EXTRA_WRITE_PATHS)), *tmp_dirs, *([ah] if ah else [])):
@@ -211,9 +213,13 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
     if launcher:
         # Script launchers must be reopened by their interpreter after exec.
         L.append(f'(allow file-read* (literal "{_sb_path(launcher)}"))')
+    if guard_dir:
+        L.append(f'(allow file-read* (subpath "{_sb_path(guard_dir)}"))')
     # stat() of the parents of HOME and of the workdir so getcwd/realpath work (no listing, no contents)
     L.append("(allow file-read-metadata")
-    for base in (home, wd, *tmp_dirs, *([ah] if ah else []), *git_dirs, *([launcher] if launcher else [])):
+    for base in (home, wd, *tmp_dirs, *git_dirs, ah, launcher, guard_dir):
+        if base is None:
+            continue
         L.append(f'  (literal "{_sb_path(base)}")')
         parent = os.path.dirname(base)
         while parent and parent != "/":
@@ -275,6 +281,9 @@ def build_profile(workdir: str, home: str | None = None, tmp_dirs: tuple[str, ..
         if name == "Library":
             continue
         L.append(f'(deny file-read* file-write* (subpath "{_sb_path(os.path.join(home, name))}"))')
+    if guard_dir:
+        # A stat of the override marker is enough to check its age.
+        L.append(f'(allow file-read-metadata (literal "{_sb_path(str(mini_suite_guard.override_path()))}"))')
     if secret_regexes:
         # Secret file names (.env, keys): last rule wins, so these go at the very end, after every allow
         # (workdir, git dirs, temp). Hard links and clones are denied too: Seatbelt matches the path used to
@@ -905,8 +914,7 @@ async def _run_agy_jailed(binary, task, norm, timeout_s, profile_path, on_proc) 
             prompt.seek(0)
             env = {**child_env(), "HOME": norm["agy_home"],
                    "TMPDIR": norm.get("temp_dir", norm["agy_home"]), **git_env()}
-            if "_jid" in norm:
-                env = delegate_policy.child_env(env, norm["_jid"], chain_id=norm["_chain_id"])
+            env = delegate_policy.child_env(env, norm.get("_jid"), chain_id=norm.get("_chain_id"))
             proc = await start_managed_process(
                 *cmd, cwd=norm["workdir"], stdin=prompt,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

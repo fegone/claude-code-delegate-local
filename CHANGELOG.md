@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added (2026-12-19)
+- **Mac mini suite guard.** Set `DELEGATE_MINI_SUITE_GUARD=1` to refuse local test runners in delegated jobs and direct suites to `suite-dispatch` or CI.
 - **Gemini (agy) `family="helium"`.** `delegate_to_gemini` and `submit_gemini` accept helium with `gemini-helium-{low|medium|high|xhigh}`.
 
 ### Changed (2026-12-12. agy jail: clipboard and signals denied, shell stays opt-in)
