@@ -143,6 +143,12 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_WAIT_INTERVAL`, `DELEGATE_WAIT_TAG_LOOKBACK_S` | 5 / 600 | Watcher poll interval and tag lookback in seconds. The lookback also applies when checking tag reuse. |
 | `DELEGATE_TEST_ISOLATION`, `DELEGATE_TEST_ISOLATION_ROOT` | Unset | Test-only storage guard. Presence of the first variable requires an absolute storage root in the second. |
 
+### Mac mini test suites
+
+Set `DELEGATE_MINI_SUITE_GUARD=1` in the MCP server environment to block Jest, Vitest, Mocha, Playwright, and pytest in delegated jobs on hosts whose short name starts with `mac-mini-2`. Run suites with `suite-dispatch --mem 12G <repo> -- <command>` or in CI.
+
+Local suites are allowed under `~/develop/NeolaDental/call-crm`. Félix can allow other local suites for four hours with `touch ~/.claude/mini-heavy-ok`.
+
 ## Tools exposed
 
 | Tool | Purpose |

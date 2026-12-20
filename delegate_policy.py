@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+import mini_suite_guard
 from delegate_state import IsolationViolation, enforce_isolation, workdir_forbidden
 
 _CHAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -140,7 +141,7 @@ def child_env(env: dict[str, str], job_id: str | None = None, *, chain_id: str |
         "DELEGATE_CHAIN_ID": chain_id if chain_id is not None else current_chain_id(),
         "DELEGATE_PARENT_JOB_ID": job_id or f"run-{uuid.uuid4().hex[:12]}",
     }
-    return env | markers
+    return mini_suite_guard.guard_env(env | markers)
 
 
 def validate_claude_workdir(workdir: str, *, write: bool = False) -> str:

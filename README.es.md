@@ -141,6 +141,12 @@ Define estas variables en el entorno MCP de Claude Code.
 | `DELEGATE_WAIT_INTERVAL`, `DELEGATE_WAIT_TAG_LOOKBACK_S` | 5 / 600 | Intervalo de consulta y ventana de búsqueda por etiqueta, en segundos. La ventana también se usa al comprobar si una etiqueta ya se usó. |
 | `DELEGATE_TEST_ISOLATION`, `DELEGATE_TEST_ISOLATION_ROOT` | Sin configurar | Protección de almacenamiento para pruebas. Si existe la primera variable, la segunda debe indicar una ruta absoluta. |
 
+### Suites de pruebas en el Mac mini
+
+Configura `DELEGATE_MINI_SUITE_GUARD=1` en el entorno del servidor MCP para bloquear Jest, Vitest, Mocha, Playwright y pytest en tareas delegadas en equipos cuyo nombre corto empiece por `mac-mini-2`. Ejecuta las suites con `suite-dispatch --mem 12G <repo> -- <comando>` o en CI.
+
+Las suites locales están permitidas bajo `~/develop/NeolaDental/call-crm`. Félix puede habilitar otras suites locales durante cuatro horas con `touch ~/.claude/mini-heavy-ok`.
+
 ## Herramientas expuestas
 
 | Herramienta | Uso |

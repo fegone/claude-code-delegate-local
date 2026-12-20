@@ -18,6 +18,7 @@ from delegate_state import enforce_isolation, isolation_environment, IsolationVi
 import delegate_policy
 import delegate_state
 import gemini_jobs as _gemini_jobs
+import mini_suite_guard
 
 import asyncio
 import atexit
@@ -3490,9 +3491,13 @@ CODEX_HOST_PROFILE = "delegate-host"
 
 
 def _codex_host_filesystem(sandbox: str) -> str:
-    """Inline TOML for the host permission profile: the workdir only, plus a minimal platform read set."""
+    """Inline TOML for the host permission profile."""
     access = "write" if sandbox == "workspace-write" else "read"
-    return '{":minimal"="read", ":project_roots"={"."="%s"}}' % access
+    filesystem = f'":minimal"="read", ":project_roots"={{"."="{access}"}}'
+    if mini_suite_guard.enabled():
+        for path in (mini_suite_guard.GUARDS_DIR, mini_suite_guard.override_path()):
+            filesystem += f', {json.dumps(str(path), ensure_ascii=False)}="read"'
+    return "{" + filesystem + "}"
 
 
 def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
