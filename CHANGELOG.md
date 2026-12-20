@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added (2026-12-19)
+- **Gemini (agy) `family="helium"`.** `delegate_to_gemini` and `submit_gemini` accept helium with `gemini-helium-{low|medium|high|xhigh}`.
+
 ### Changed (2026-12-12. agy jail: clipboard and signals denied, shell stays opt-in)
 
 The agy jail now denies the clipboard (`pbpaste`) and signals to other processes. agy keeps its own `--sandbox` by default (its shell fails, rc 71, nested Seatbelt); `DELEGATE_GEMINI_AGY_SANDBOX_FLAG=0` makes the shell work but exposes login keychain items via `/usr/bin/security`, which agy needs to sign in. `_build_cmd` refuses flag-off without a jail. Measurements in `docs/CODEX-HOST.md`.

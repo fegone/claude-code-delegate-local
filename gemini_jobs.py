@@ -38,8 +38,9 @@ from delegate_state import enforce_isolation, isolation_environment, redacted_ex
 from process_group import start_managed_process
 
 EFFORTS = ("low", "medium", "high")
+HELIUM_EFFORTS = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORT = "medium"
-FAMILIES = ("gemini", "sonnet", "argon", "hydrogen", "neon", "carbon")
+FAMILIES = ("gemini", "sonnet", "argon", "hydrogen", "neon", "carbon", "helium")
 DEFAULT_FAMILY = "gemini"
 # Allowlist of exposed models. `agy models` also lists claude-opus-* and gpt-oss-* models: not exposed.
 GEMINI_MODELS = {f"gemini-3.8-flash-{e}": e for e in EFFORTS}
@@ -48,6 +49,7 @@ ARGON_MODELS = {f"gemini-4-argon-{e}": e for e in EFFORTS}
 HYDROGEN_MODELS = {f"gemini-4-hydrogen-{e}": e for e in EFFORTS}
 NEON_MODELS = {f"gemini-4-neon-{e}": e for e in EFFORTS}
 CARBON_MODELS = {f"gemini-4-carbon-{e}": e for e in EFFORTS}
+HELIUM_MODELS = {f"gemini-helium-{e}": e for e in HELIUM_EFFORTS}
 FAMILY_MODELS = {
     "gemini": GEMINI_MODELS,
     "sonnet": SONNET_MODELS,
@@ -55,6 +57,7 @@ FAMILY_MODELS = {
     "hydrogen": HYDROGEN_MODELS,
     "neon": NEON_MODELS,
     "carbon": CARBON_MODELS,
+    "helium": HELIUM_MODELS,
 }
 DEFAULT_TIMEOUT_S = 900
 MAX_TIMEOUT_S = 7200
@@ -564,6 +567,8 @@ def model_for(effort: str, family: str = DEFAULT_FAMILY) -> str:
         return f"gemini-4-neon-{effort}"
     if fam == "carbon":
         return f"gemini-4-carbon-{effort}"
+    if fam == "helium":
+        return f"gemini-helium-{effort}"
     if fam == "gemini":
         return f"gemini-3.8-flash-{effort}"
     raise ValueError(f"family inválido: {family!r} (válidos: {', '.join(FAMILIES)})")
@@ -661,14 +666,16 @@ def validate(task, workdir, effort, timeout_s, family: str = DEFAULT_FAMILY, all
     if fam not in FAMILIES:
         return {"success": False,
                 "error": f"family inválido: {family!r} (válidos: {', '.join(FAMILIES)}). "
-                         "Solo se admiten 'gemini', 'sonnet', 'argon', 'hydrogen', 'neon' y 'carbon'."}, {}
+                         "Solo se admiten 'gemini', 'sonnet', 'argon', 'hydrogen', 'neon', 'carbon' y 'helium'."}, {}
     eff = effort.strip().lower() or DEFAULT_EFFORT
-    if eff not in EFFORTS:
+    allowed_efforts = HELIUM_EFFORTS if fam == "helium" else EFFORTS
+    if eff not in allowed_efforts:
         allowed = {"gemini": "gemini-3.8-flash-*", "sonnet": "claude-sonnet-5-5-*",
                    "argon": "gemini-4-argon-*", "hydrogen": "gemini-4-hydrogen-*",
-                   "neon": "gemini-4-neon-*", "carbon": "gemini-4-carbon-*"}[fam]
+                   "neon": "gemini-4-neon-*", "carbon": "gemini-4-carbon-*",
+                   "helium": "gemini-helium-*"}[fam]
         return {"success": False,
-                "error": f"effort inválido: {effort!r} (válidos: {', '.join(EFFORTS)}). "
+                "error": f"effort inválido: {effort!r} (válidos: {', '.join(allowed_efforts)}). "
                          f"Solo se exponen los modelos {allowed}."}, {}
     model = model_for(eff, fam)
     if model not in FAMILY_MODELS[fam]:

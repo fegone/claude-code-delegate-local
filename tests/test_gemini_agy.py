@@ -284,7 +284,7 @@ async def test_submit_neon_defaults_to_medium(wd, monkeypatch):
 def test_invalid_family_rejected(wd, bad):
     err, _ = gemini_jobs.validate("t", wd, "medium", 30, family=bad, allow_danger=True)
     assert err and "family inválido" in err["error"]
-    assert "Solo se admiten 'gemini', 'sonnet', 'argon', 'hydrogen', 'neon' y 'carbon'" in err["error"]
+    assert "Solo se admiten 'gemini', 'sonnet', 'argon', 'hydrogen', 'neon', 'carbon' y 'helium'" in err["error"]
 
 
 def test_opus_and_gpt_oss_rejected(wd):
@@ -1162,3 +1162,19 @@ def test_only_carbon_models_exposed():
     assert set(gemini_jobs.FAMILY_MODELS["carbon"]) == {
         f"gemini-4-carbon-{effort}" for effort in ("low", "medium", "high")
     }
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_helium_maps_to_model(wd, effort):
+    model = f"gemini-helium-{effort}"
+    assert gemini_jobs.model_for(effort, "helium") == model
+    err, norm = gemini_jobs.validate("t", wd, effort, 30, family="Helium", allow_danger=True)
+    assert err is None
+    assert norm["family"] == "helium"
+    assert norm["effort"] == effort
+    assert norm["model"] == model
+
+
+def test_gemini_xhigh_effort_rejected(wd):
+    err, _ = gemini_jobs.validate("t", wd, "xhigh", 30, family="gemini", allow_danger=True)
+    assert err and "effort inválido" in err["error"] and "gemini-3.8-flash-*" in err["error"]
