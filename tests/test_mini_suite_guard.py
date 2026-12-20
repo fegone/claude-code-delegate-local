@@ -116,3 +116,13 @@ def test_python_refuses_pytest_script_and_allows_other_code(guarded_env, tmp_pat
 
     result = _run([sys.executable, "-c", "print(1)", "-m", "pytest"], guarded_env, tmp_path)
     assert (result.returncode, result.stdout, result.stderr) == (0, "1\n", "")
+
+
+def test_guard_fails_open_when_files_missing(monkeypatch, tmp_path, capsys):
+    import mini_suite_guard as m
+    monkeypatch.setenv("DELEGATE_MINI_SUITE_GUARD", "1")
+    monkeypatch.setattr(m, "NODE_GUARD", tmp_path / "missing.cjs")
+    monkeypatch.setattr(m, "_WARNED", False)
+    env = {"NODE_OPTIONS": "--max-old-space-size=512"}
+    assert m.guard_env(env) == env
+    assert "WITHOUT the guard" in capsys.readouterr().err
