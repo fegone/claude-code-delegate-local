@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Wrapper for GGA (pre-commit reviewer). Installed as ~/bin/gga, which comes before Homebrew in PATH.
+# GGA runs `codex exec` with no model, effort or sandbox, so it inherits the interactive ~/.codex/config.toml
+# (Astra xhigh with full disk access). The shim folder puts a confined `codex` first, only for GGA.
+set -euo pipefail
+self=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+real=/opt/homebrew/bin/gga
+[ -x "$real" ] || { echo "gga wrapper: $real not found" >&2; exit 127; }
+[ -x "$self/shim/codex" ] || { echo "gga wrapper: codex shim missing in $self/shim" >&2; exit 127; }
+PATH="$self/shim:$PATH" exec "$real" "$@"

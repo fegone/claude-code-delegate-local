@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import pathlib
+import pwd
 import random
 import re
 import shutil
@@ -3488,6 +3489,7 @@ def _codex_is_astra(model: str) -> bool:
 
 
 CODEX_HOST_PROFILE = "delegate-host"
+CODEX_DEFAULT_PROFILE = "delegate-default"
 
 
 def _codex_host_filesystem(sandbox: str) -> str:
@@ -3498,6 +3500,78 @@ def _codex_host_filesystem(sandbox: str) -> str:
         for path in (mini_suite_guard.GUARDS_DIR, mini_suite_guard.override_path()):
             filesystem += f', {json.dumps(str(path), ensure_ascii=False)}="read"'
     return "{" + filesystem + "}"
+
+
+# Default profile (no DELEGATE_ALLOWED_ROOT). The stock sandbox lets a job read the whole disk, and whatever
+# it reads goes to the provider. Here the home directory is closed and only code, toolchains and shared
+# skills are reopened: a denylist would miss the next credential store someone adds under $HOME.
+# The reopened paths are the ones real jobs used (1,270 exec sessions, 2026-12-12 to 2026-12-22).
+CODEX_HOME_READ = (
+    "develop", "dev", "bin", "flutter", "fvm", ".fvm", ".nvm/versions", ".volta/tools", ".bun/bin", ".cargo/bin",
+    ".rustup", ".pub-cache", ".npm/_npx", ".npm/_cacache", ".cache/uv", ".cache/ms-playwright",
+    "Library/Caches/ms-playwright", "Library/Caches/pip", "Library/pnpm",
+    ".local/bin", ".local/share/uv", ".local/pipx",
+    ".gitconfig", ".gitignore_global", ".agents/skills", ".codex/skills",
+    ".claude/skills", ".claude/roles", ".claude/docs", ".claude/design",
+)
+# Closed even if missing at launch: a job may outlive the moment they appear.
+CODEX_HOME_ALWAYS_CLOSED = _HTTP_HOME_STORES + (".claude.json", ".zshrc", ".zshenv", ".netrc", ".npmrc", ".env")
+# Secret stores outside $HOME, plus the scratch folder of every Claude session (transcripts, tool output).
+CODEX_ROOT_CLOSED = ("/Volumes", f"/private/tmp/claude-{os.getuid()}", "/opt/homebrew/etc/wireguard")
+# Financial and HR repos: only a job started inside them may read them.
+CODEX_PRIVATE_REPOS = ("develop/NeolaDental/CPA", "develop/NeolaDental/HR-Neola")
+
+
+def _codex_named_env_globs() -> tuple[str, ...]:
+    """Close `name.env` but not the `flutter_native_integration.env` that Flutter generates in every build.
+
+    Globs only support deny, so the exception is spelled as "the ending differs at the n-th letter"."""
+    keep = "_integration"
+    sizes = range(1, len(keep) + 1)
+    return (*(f"**/*[!{keep[-n]}]{keep[len(keep) - n + 1:]}.env" for n in sizes),
+            *(f"**/{keep[-n:]}.env" for n in sizes))  # names shorter than the exception
+
+
+# `[!es]*` keeps .env.example and .env.sample readable; staging is closed by name.
+CODEX_SECRET_GLOBS = ("**/.env", "**/.env.[!es]*", "**/.env.staging*", *_codex_named_env_globs(),
+                      "**/secrets/**", "**/*password*.txt",
+                      "**/*.pem", "**/*.key", "**/*.p12", "**/*.p8",
+                      "**/*.keystore", "**/*.jks", "**/id_rsa", "**/id_ed25519")
+
+
+def _codex_default_filesystem(sandbox: str, workdir_abs: str) -> str:
+    """Inline TOML for the default permission profile."""
+    def entry(path, access: str) -> str:
+        return f"{json.dumps(str(path), ensure_ascii=False)}={json.dumps(access)}"
+
+    home = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+    write = sandbox == "workspace-write"
+    entries = [entry(":root", "read")]
+    # Close every child instead of the directory itself: git resolves worktree paths component by component
+    # and fails if $HOME cannot be stat'ed. A `$HOME/*` glob does not work: it left ~/.claude readable.
+    reopened = {rel for rel in CODEX_HOME_READ if "/" not in rel}
+    try:
+        children = set(os.listdir(home)) | set(CODEX_HOME_ALWAYS_CLOSED)
+        entries += [entry(home / name, "none") for name in sorted(children - reopened)]
+    except OSError:
+        entries.append(entry(home, "none"))
+    entries += [entry(home / rel, "read") for rel in CODEX_HOME_READ]
+    # A job that runs inside a closed folder keeps its own project readable through :project_roots.
+    workdir = pathlib.Path(os.path.realpath(workdir_abs))
+    closed = [pathlib.Path(p) for p in CODEX_ROOT_CLOSED] + [home / rel for rel in CODEX_PRIVATE_REPOS]
+    entries += [entry(path, "none") for path in closed if workdir != path]
+    entries += [entry(home / top / glob, "none") for top in ("develop", "dev") for glob in CODEX_SECRET_GLOBS]
+    if write:
+        entries += [entry(":tmpdir", "write"), entry(":slash_tmp", "write")]
+    if mini_suite_guard.enabled():
+        entries += [entry(path, "read") for path in (mini_suite_guard.GUARDS_DIR, mini_suite_guard.override_path())]
+    project = [entry(".", "write" if write else "read")]
+    if write:
+        # Same metadata the stock workspace-write sandbox protects.
+        project += [entry(name, "read") for name in (".git", ".codex", ".agents")]
+    project += [entry(glob, "none") for glob in CODEX_SECRET_GLOBS]
+    entries.append('":project_roots"={' + ", ".join(project) + "}")
+    return "{" + ", ".join(entries) + "}"
 
 
 def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
@@ -3513,14 +3587,19 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
     # Host profile (DELEGATE_ALLOWED_ROOT set): the stock "read-only" sandbox can still READ the whole
     # disk, so use a permission profile that reads and writes only inside the workdir (plus the
     # platform minimum a shell needs). Measured 2026-12-12: reads outside the workdir fail.
-    confined = os.getenv("DELEGATE_ALLOWED_ROOT") is not None and sandbox in ("read-only", "workspace-write")
+    # Without it, the default profile closes the home directory except code and toolchains.
+    profile = None
+    if sandbox in ("read-only", "workspace-write"):
+        profile = ((CODEX_HOST_PROFILE, _codex_host_filesystem(sandbox))
+                   if os.getenv("DELEGATE_ALLOWED_ROOT") is not None
+                   else (CODEX_DEFAULT_PROFILE, _codex_default_filesystem(sandbox, workdir_abs)))
     cmd = [
         CODEX_BIN, "exec",
         "-m", model,
         "-C", workdir_abs,
-        *(["-c", f'default_permissions="{CODEX_HOST_PROFILE}"',
-           "-c", f"permissions.{CODEX_HOST_PROFILE}.filesystem={_codex_host_filesystem(sandbox)}"]
-          if confined else ["-s", sandbox]),
+        *(["-c", f'default_permissions="{profile[0]}"',
+           "-c", f"permissions.{profile[0]}.filesystem={profile[1]}"]
+          if profile else ["-s", sandbox]),
         "--skip-git-repo-check",
         "--json",
         "-o", out_file,
