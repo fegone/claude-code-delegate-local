@@ -1,5 +1,6 @@
 """Codex confinement: host profile (DELEGATE_ALLOWED_ROOT) and default profile (closed home directory)."""
 import asyncio
+import os
 import tomllib
 from types import SimpleNamespace
 
@@ -147,7 +148,7 @@ def test_unlistable_home_is_closed_whole(fake_home, monkeypatch):
     def refuse(_path):
         raise PermissionError
     monkeypatch.setattr(server.os, "listdir", refuse)
-    assert tomllib.loads("f=" + server._codex_default_filesystem("read-only"))["f"][str(fake_home)] == "none"
+    assert tomllib.loads("f=" + server._codex_default_filesystem("read-only", "/tmp/w"))["f"][str(fake_home)] == "none"
 
 
 def test_worker_command_disables_both_delegate_server_names(monkeypatch):
@@ -155,3 +156,24 @@ def test_worker_command_disables_both_delegate_server_names(monkeypatch):
     cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
     for name in ("claude-delegate-local", "delegate-local"):
         assert f'mcp_servers.{name}={{command="/usr/bin/false",enabled=false}}' in cmd
+
+
+def test_named_env_globs_only_spare_the_flutter_file():
+    import fnmatch
+    globs = [g.removeprefix("**/") for g in server._codex_named_env_globs()]
+    closed = lambda name: any(fnmatch.fnmatchcase(name, g) for g in globs)
+    for name in ("resend.env", "cloudflare.env", "production.env", "integration.env", "my-integration.env", "a.env"):
+        assert closed(name), name
+    assert not closed("flutter_native_integration.env")
+    assert not closed("app.env.example") and not closed("env.py")
+
+
+def test_stores_outside_home_and_private_repos_are_closed(fake_home):
+    fs = _filesystem(server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s"))
+    for path in ("/Volumes", f"/private/tmp/claude-{os.getuid()}", "/opt/homebrew/etc/wireguard",
+                 str(fake_home / "develop/NeolaDental/CPA"), str(fake_home / "develop/NeolaDental/HR-Neola")):
+        assert fs[path] == "none", path
+    repo = fake_home / "develop/NeolaDental/CPA"
+    repo.mkdir(parents=True)
+    own = _filesystem(server._codex_cmd("gpt-6.2-sol", str(repo), "read-only", "/tmp/o", "-", "low", "/tmp/s"))
+    assert str(repo) not in own

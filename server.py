@@ -3516,12 +3516,30 @@ CODEX_HOME_READ = (
 )
 # Closed even if missing at launch: a job may outlive the moment they appear.
 CODEX_HOME_ALWAYS_CLOSED = _HTTP_HOME_STORES + (".claude.json", ".zshrc", ".zshenv", ".netrc", ".npmrc", ".env")
-# Globs only support deny. `[!es]*` keeps .env.example and .env.sample readable; staging is closed by name.
-CODEX_SECRET_GLOBS = ("**/.env", "**/.env.[!es]*", "**/.env.staging*", "**/*.pem", "**/*.p12", "**/*.p8",
+# Secret stores outside $HOME, plus the scratch folder of every Claude session (transcripts, tool output).
+CODEX_ROOT_CLOSED = ("/Volumes", f"/private/tmp/claude-{os.getuid()}", "/opt/homebrew/etc/wireguard")
+# Financial and HR repos: only a job started inside them may read them.
+CODEX_PRIVATE_REPOS = ("develop/NeolaDental/CPA", "develop/NeolaDental/HR-Neola")
+
+
+def _codex_named_env_globs() -> tuple[str, ...]:
+    """Close `name.env` but not the `flutter_native_integration.env` that Flutter generates in every build.
+
+    Globs only support deny, so the exception is spelled as "the ending differs at the n-th letter"."""
+    keep = "_integration"
+    sizes = range(1, len(keep) + 1)
+    return (*(f"**/*[!{keep[-n]}]{keep[len(keep) - n + 1:]}.env" for n in sizes),
+            *(f"**/{keep[-n:]}.env" for n in sizes))  # names shorter than the exception
+
+
+# `[!es]*` keeps .env.example and .env.sample readable; staging is closed by name.
+CODEX_SECRET_GLOBS = ("**/.env", "**/.env.[!es]*", "**/.env.staging*", *_codex_named_env_globs(),
+                      "**/secrets/**", "**/*password*.txt",
+                      "**/*.pem", "**/*.key", "**/*.p12", "**/*.p8",
                       "**/*.keystore", "**/*.jks", "**/id_rsa", "**/id_ed25519")
 
 
-def _codex_default_filesystem(sandbox: str) -> str:
+def _codex_default_filesystem(sandbox: str, workdir_abs: str) -> str:
     """Inline TOML for the default permission profile."""
     def entry(path, access: str) -> str:
         return f"{json.dumps(str(path), ensure_ascii=False)}={json.dumps(access)}"
@@ -3538,6 +3556,10 @@ def _codex_default_filesystem(sandbox: str) -> str:
     except OSError:
         entries.append(entry(home, "none"))
     entries += [entry(home / rel, "read") for rel in CODEX_HOME_READ]
+    # A job that runs inside a closed folder keeps its own project readable through :project_roots.
+    workdir = pathlib.Path(os.path.realpath(workdir_abs))
+    closed = [pathlib.Path(p) for p in CODEX_ROOT_CLOSED] + [home / rel for rel in CODEX_PRIVATE_REPOS]
+    entries += [entry(path, "none") for path in closed if workdir != path]
     entries += [entry(home / top / glob, "none") for top in ("develop", "dev") for glob in CODEX_SECRET_GLOBS]
     if write:
         entries += [entry(":tmpdir", "write"), entry(":slash_tmp", "write")]
@@ -3570,7 +3592,7 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
     if sandbox in ("read-only", "workspace-write"):
         profile = ((CODEX_HOST_PROFILE, _codex_host_filesystem(sandbox))
                    if os.getenv("DELEGATE_ALLOWED_ROOT") is not None
-                   else (CODEX_DEFAULT_PROFILE, _codex_default_filesystem(sandbox)))
+                   else (CODEX_DEFAULT_PROFILE, _codex_default_filesystem(sandbox, workdir_abs)))
     cmd = [
         CODEX_BIN, "exec",
         "-m", model,

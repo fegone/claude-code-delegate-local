@@ -3,9 +3,13 @@
 # The prompt already carries the code under review, so the job needs nothing outside the repo.
 set -euo pipefail
 real=/opt/homebrew/bin/codex
-[ "${1:-}" = exec ] || exec "$real" "$@"
+[ "$*" = --version ] && exec "$real" --version
+# Exactly what GGA 2.10.1 passes. Any other argument (-c, -s, -C...) could reopen the jail.
+if [ $# -ne 4 ] || [ "$1" != exec ] || [ "$2" != --output-last-message ] || [ "$4" != - ]; then
+  echo "gga codex shim: unexpected arguments, refusing to run" >&2; exit 64
+fi
 shift
-fs='{":minimal"="read",":project_roots"={"."="read","**/.env"="none","**/.env.[!es]*"="none","**/.env.staging*"="none","**/*.pem"="none","**/*.p8"="none","**/*.p12"="none","**/*.jks"="none","**/*.keystore"="none"}}'
+fs='{":minimal"="read",":project_roots"={"."="read","**/.env"="none","**/.env.[!es]*"="none","**/.env.staging*"="none","**/*.env"="none","**/secrets/**"="none","**/*.key"="none","**/*.pem"="none","**/*.p8"="none","**/*.p12"="none","**/*.jks"="none","**/*.keystore"="none"}}'
 exec "$real" exec -m "${GGA_CODEX_MODEL:-gpt-6.2-sol}" -c "model_reasoning_effort=\"${GGA_CODEX_EFFORT:-low}\"" \
   --ignore-user-config -c 'forced_login_method="chatgpt"' -c 'cli_auth_credentials_store="file"' \
   -c 'approval_policy="never"' -c 'default_permissions="gga"' -c "permissions.gga.filesystem=$fs" \
