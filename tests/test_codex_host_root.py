@@ -1,5 +1,7 @@
-"""Codex workdir and sandbox confinement under the host profile (DELEGATE_ALLOWED_ROOT)."""
+"""Codex confinement: host profile (DELEGATE_ALLOWED_ROOT) and default profile (closed home directory)."""
 import asyncio
+import tomllib
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,11 +104,50 @@ def test_host_command_uses_confined_permission_profile(monkeypatch):
     assert '{"."="write"}' in " ".join(rw)
 
 
-def test_without_root_the_stock_sandbox_flag_is_kept(monkeypatch):
+def _filesystem(cmd, profile="delegate-default"):
+    prefix = f"permissions.{profile}.filesystem="
+    return tomllib.loads("f=" + next(c for c in cmd if c.startswith(prefix))[len(prefix):])["f"]
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    for name in (".claude", ".ssh", ".brand-new-store", "develop", "dev"):
+        (home / name).mkdir(parents=True)
+    (home / ".claude.json").write_text("{}")
     monkeypatch.delenv("DELEGATE_ALLOWED_ROOT", raising=False)
+    monkeypatch.setattr(server.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+    return home
+
+
+def test_without_root_the_home_directory_is_closed(fake_home):
     cmd = server._codex_cmd("gpt-6.2-sol", "/tmp/w", "read-only", "/tmp/o", "-", "low", "/tmp/s")
-    assert cmd[cmd.index("-s") + 1] == "read-only"
-    assert not any("default_permissions" in c for c in cmd)
+    assert "-s" not in cmd and 'default_permissions="delegate-default"' in cmd
+    fs = _filesystem(cmd)
+    for name in (".claude", ".ssh", ".brand-new-store", ".claude.json", ".codex", ".config", ".zshrc"):
+        assert fs[str(fake_home / name)] == "none", name
+    # The directory itself stays reachable, or git fails inside worktrees.
+    assert str(fake_home) not in fs
+    assert fs[str(fake_home / "develop")] == "read"
+    assert fs[str(fake_home / ".claude/skills")] == "read"
+    assert fs[":project_roots"]["."] == "read"
+    assert ":tmpdir" not in fs and ":slash_tmp" not in fs
+
+
+def test_without_root_secret_files_are_closed_in_code_folders(fake_home):
+    fs = _filesystem(server._codex_cmd("gpt-6.2-sol", "/tmp/w", "workspace-write", "/tmp/o", "-", "low", "/tmp/s"))
+    for glob in ("**/.env", "**/.env.staging*", "**/*.pem"):
+        assert fs[":project_roots"][glob] == "none"
+        assert fs[str(fake_home / "develop" / glob)] == "none"
+    assert fs[":project_roots"]["."] == "write" and fs[":project_roots"][".git"] == "read"
+    assert fs[":tmpdir"] == fs[":slash_tmp"] == "write"
+
+
+def test_unlistable_home_is_closed_whole(fake_home, monkeypatch):
+    def refuse(_path):
+        raise PermissionError
+    monkeypatch.setattr(server.os, "listdir", refuse)
+    assert tomllib.loads("f=" + server._codex_default_filesystem("read-only"))["f"][str(fake_home)] == "none"
 
 
 def test_worker_command_disables_both_delegate_server_names(monkeypatch):

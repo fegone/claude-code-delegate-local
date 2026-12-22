@@ -227,6 +227,8 @@ For HTTP routing, the prefixes `deepseek-`, `openai-`, `gpt-`, `qwen-`, `minimax
 ## Best practices
 
 - Keep tasks scoped to a specific project directory and describe how to verify the result.
+- **Codex reads.** Without `DELEGATE_ALLOWED_ROOT`, jobs run under the `delegate-default` permission profile: the home directory is closed except code folders, toolchains and shared skills (`CODEX_HOME_READ` in `server.py`), and `.env`, `.pem` and keystore files are closed inside code folders. A job that needs another path under `$HOME` must get it in its workdir, or the path is added to that list. `danger-full-access` is not confined.
+- **GGA.** `scripts/gga/gga` wraps the pre-commit reviewer so `GGA_PROVIDER=codex` runs Sol low in a read-only profile limited to the repo. Install: `ln -s "$PWD/scripts/gga/gga" ~/bin/gga`. Undo: delete the link.
 - Keep prompts, files, context, and tags for cloud backends free of PHI, PII, and secrets. This is an operational rule. Workdir and sandbox checks do not inspect content for sensitive data.
 - Codex, Antigravity, and dsh reject workdirs that overlap any provider's default or overridden job state, including ancestors, descendants, and symlink targets. Codex and Antigravity also reject the filesystem root, the home directory, and protected home subdirectories.
 - The HTTP file tools confine paths to the workdir by default. The HTTP shell tool requires macOS Seatbelt. It uses private temp storage without network access, and review agents have read-only access to the checkout. Disable the shell with `DELEGATE_RUN_BASH=0`. Explicit provider URLs must use HTTP(S) and an allowlisted host. The default allowlist contains only loopback hosts.
