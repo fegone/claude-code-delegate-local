@@ -91,7 +91,8 @@ def test_a_failure_logs_the_kind_of_error_not_its_text(tmp_path, monkeypatch):
         "ornith", "ornith", 1.0,
     )
     rec = _read(log)[0]
-    assert rec["error_kind"] == "backend call failed"
+    assert rec["failure_kind"] == "timeout"
+    assert "error_kind" not in rec
     assert "Ana" not in log.read_text()
     assert "error" not in rec
 

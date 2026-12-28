@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from delegate_state import enforce_isolation, isolation_environment, IsolationViolation, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata as job_metadata, persist_failed, owner_alive, watch_fields, sanitize_metadata
 import delegate_policy
+import dispatch_log
 import delegate_state
 import gemini_jobs as _gemini_jobs
 import mini_suite_guard
@@ -23,8 +24,10 @@ import mini_suite_guard
 import asyncio
 import atexit
 import fcntl
+import functools
 from functools import lru_cache
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -1370,60 +1373,50 @@ CROSS_PROCESS_SLOTS = os.getenv("DELEGATE_CROSS_PROCESS_SLOTS", "1").lower() not
 # 🔒 Lo que se escribe es METADATO Y NADA MAS: ni la tarea, ni la respuesta, ni rutas
 # del proyecto. Este fichero vive en el disco del que despacha y no debe poder
 # reconstruir el trabajo — menos aun en los proyectos con PHI.
-_LOG_PATH = pathlib.Path(enforce_isolation(
-    os.getenv("DELEGATE_LOG_PATH",
-              os.path.expanduser("~/.cache/claude-delegate-local/dispatches.jsonl"))
-))
-_LOG_MAX_BYTES = int(os.getenv("DELEGATE_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
+_LOG_PATH = dispatch_log.LOG_PATH
+_LOG_MAX_BYTES = dispatch_log.LOG_MAX_BYTES
 _LOG_FIELDS = (
-    "success", "model", "response_model", "fallback_note", "terminal_text", "agent_name", "agent_source",
+    "success", "model", "response_model", "terminal_text", "agent_name", "agent_source",
     "turns", "max_turns", "tool_calls", "malformed_calls", "deduped_calls",
     "evicted_tool_results", "nudges", "resumed_after_nudge", "elapsed_s",
     "tokens_in", "tokens_out", "cache_read_tokens", "cache_creation_tokens",
     "cache_hit_pct", "stop_reason", "hit_turn_limit", "incomplete",
     "bash_calls", "bash_failures", "last_bash_exit", "timeout_scope",
-    "failed_over_from", "requested_model", "failover_note", "model_used", "failover_tried", "turn_failed",
+    "failed_over_from", "requested_model", "model_used", "failover_tried", "turn_failed",
 )
 
 
-def _log_dispatch(result: dict, requested: str, bucket: str, queued_s: float) -> None:
-    """Anota el despacho. Best-effort a proposito: un fallo aqui NUNCA puede tumbar
-    un despacho que fue bien, asi que se traga cualquier excepcion."""
+_LOG_NAME_FIELDS = frozenset({"model", "response_model", "agent_name", "requested_model",
+                              "model_used", "failed_over_from"})
+
+
+def _log_dispatch(result: dict, requested: str, bucket: str, queued_s: float,
+                  route: str = "http") -> None:
+    """Record one finished HTTP dispatch or blocking Codex run. Best-effort: see dispatch_log."""
     try:
-        if os.getenv("DELEGATE_LOG", "1") == "0":
-            return
         rec: dict[str, Any] = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "requested_model": requested,
+            "route": route,
+            "requested_model": dispatch_log.safe_name(requested),
             "bucket": bucket,
             "queued_s": round(queued_s, 1),
         }
         for k in _LOG_FIELDS:
             if k in result:
-                rec[k] = result[k]
-        # De un fallo interesa el TIPO, no el texto: puede llevar fragmentos de la tarea.
-        err = result.get("error")
-        if isinstance(err, str) and err:
-            rec["error_kind"] = err.split(":", 1)[0][:80]
-        # Lo que la auditoria queria contar: exito certificado por un turno anterior.
-        if result.get("success") and result.get("terminal_text") is False:
-            rec["hollow_success"] = True
-        log_path = pathlib.Path(enforce_isolation(_LOG_PATH))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        # Rotacion de un solo archivo: al pasar el tope se renombra a .1 (se pisa el
-        # anterior). Sin hilos ni dependencias; si se pierde una linea en la carrera,
-        # se pierde una linea de telemetria, no trabajo.
-        try:
-            if log_path.exists() and log_path.stat().st_size > _LOG_MAX_BYTES:
-                log_path.replace(log_path.with_suffix(".jsonl.1"))
-        except OSError:
-            pass
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-    except IsolationViolation:
-        raise
-    except Exception:  # noqa: BLE001 — telemetria jamas rompe un despacho
-        pass
+                rec[k] = dispatch_log.safe_name(result[k]) if k in _LOG_NAME_FIELDS else result[k]
+        if result.get("success"):
+            rec["status"] = "done"
+            if result.get("terminal_text") is False:
+                rec["hollow_success"] = True
+                rec["failure_kind"] = "empty_final_message"
+        else:
+            # The KIND of a failure, never its text: it can quote the task back.
+            kind = ("turn_limit" if result.get("hit_turn_limit") else
+                    dispatch_log.classify(result.get("error"), result.get("failure_kind")))
+            rec["failure_kind"] = kind
+            rec["status"] = dispatch_log.status_for(kind)
+    except Exception:  # noqa: BLE001 - telemetry never breaks a dispatch
+        return
+    dispatch_log.write(rec, _LOG_PATH, _LOG_MAX_BYTES)
 
 
 _SLOT_DIR = pathlib.Path(enforce_isolation(
@@ -2927,6 +2920,10 @@ async def _provider_admission(semaphore, provider, grace):
         semaphore.release()
 
 
+def _log_once(out: dict, log: dict) -> None:
+    _log_dispatch(out, log["requested"], log["bucket"], log["queued_s"])
+
+
 async def _dispatch_bounded(
     agent_name: str,
     task: str,
@@ -2939,20 +2936,32 @@ async def _dispatch_bounded(
     key: str | None = None,
     mode_tag: str | None = None,
 ) -> dict:
+    log = {"requested": model, "bucket": "", "queued_s": 0.0}
     try:
         chain_id = delegate_policy.reserve_jobs(1)
     except ValueError as e:
+        out = {"success": False, "error": str(e), "failure_kind": "budget"}
+        _log_once(out, log)
         return {"success": False, "error": str(e)}
     with delegate_policy.chain_scope(chain_id), ExitStack() as stack:
         token = _shell_job.set({"stack": stack})
         try:
             async with asyncio.timeout(DISPATCH_TIMEOUT):
-                return await _dispatch_with_admission(agent_name, task, workdir, max_turns, model,
-                                                      max_tokens, ctx, url, key, mode_tag)
+                out = await _dispatch_with_admission(agent_name, task, workdir, max_turns, model,
+                                                     max_tokens, ctx, url, key, mode_tag, log=log)
         except TimeoutError:
-            return {"success": False, "error": "dispatch_deadline", "timeout_scope": "dispatch"}
+            out = {"success": False, "error": "dispatch_deadline", "timeout_scope": "dispatch"}
+        except asyncio.CancelledError:
+            _log_once({"success": False, "error": "cancelled", "failure_kind": "cancelled"}, log)
+            raise
+        except Exception:
+            _log_once({"success": False}, log)
+            raise
         finally:
             _shell_job.reset(token)
+        if isinstance(out, dict):
+            _log_once(out, log)
+        return out
 
 
 async def _dispatch_with_admission(
@@ -2966,9 +2975,12 @@ async def _dispatch_with_admission(
     url: str | None = None,
     key: str | None = None,
     mode_tag: str | None = None,
+    log: dict | None = None,
 ) -> dict:
     """Admit a dispatch within bounded provider waits before starting any model work."""
+    log = {} if log is None else log
     eff_model = _dispatch_model(agent_name, model)
+    log["requested"] = eff_model
     if GATEWAY == GATEWAY_BIFROST and not url:
         try:
             _gateway_for(eff_model)
@@ -2976,16 +2988,14 @@ async def _dispatch_with_admission(
             return {"success": False, "error": str(exc)}
     t_queue0 = time.monotonic()
     sem, prov = await _get_provider_semaphore(eff_model)
+    log["bucket"] = prov
     try:
         async with _provider_admission(sem, prov, BATCH_QUEUE_GRACE):
-            queued_s = time.monotonic() - t_queue0
-            out = await _delegate_one_impl(
+            log["queued_s"] = time.monotonic() - t_queue0
+            return await _delegate_one_impl(
                 agent_name=agent_name, task=task, workdir=workdir, max_turns=max_turns,
                 model=eff_model, max_tokens=max_tokens, ctx=ctx, url=url, key=key, mode_tag=mode_tag,
             )
-            if isinstance(out, dict):
-                _log_dispatch(out, eff_model, prov, queued_s)
-            return out
     except SlotWaitTimeout as e:
         queue_error = str(e)
 
@@ -2994,6 +3004,7 @@ async def _dispatch_with_admission(
         alt_sem, alt_prov = await _get_provider_semaphore(alt)
         try:
             async with _provider_admission(alt_sem, alt_prov, FAILOVER_GRACE):
+                log.update(bucket=alt_prov, queued_s=time.monotonic() - t_queue0)
                 out = await _delegate_one_impl(
                     agent_name=agent_name, task=task, workdir=workdir, max_turns=max_turns,
                     model=alt, max_tokens=max_tokens, ctx=ctx, mode_tag=mode_tag,
@@ -3001,7 +3012,6 @@ async def _dispatch_with_admission(
                 if isinstance(out, dict):
                     out.update(failed_over_from=eff_model, requested_model=eff_model, model_used=alt,
                                failover_note=f"requested {eff_model} but served by {alt} (provider pool full)")
-                    _log_dispatch(out, eff_model, alt_prov, time.monotonic() - t_queue0)
                 return out
         except SlotWaitTimeout:
             tried.append(alt)
@@ -3016,7 +3026,7 @@ async def _dispatch_with_admission(
         "model": eff_model,
         "failover_tried": tried[1:],
     }
-    _log_dispatch(out, eff_model, prov, time.monotonic() - t_queue0)
+    log.update(bucket=prov, queued_s=time.monotonic() - t_queue0)
     return out
 
 
@@ -3623,7 +3633,38 @@ def _codex_cmd(model: str, workdir_abs: str, sandbox: str, out_file: str,
     return cmd
 
 
+def _logs_codex_run(fn):
+    """One log line per delegate_to_codex call, whichever of its exits it takes."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            requested = signature.bind(*args, **kwargs).arguments.get("model", CODEX_DEFAULT_MODEL)
+        except TypeError:
+            requested = None
+        t0 = time.monotonic()
+
+        def record(result):
+            _log_dispatch({"elapsed_s": round(time.monotonic() - t0, 1), **result},
+                          requested, "codex", 0.0, route="codex")
+
+        try:
+            result = await fn(*args, **kwargs)
+        except asyncio.CancelledError:
+            record({"success": False, "failure_kind": "cancelled"})
+            raise
+        except Exception:
+            record({"success": False})
+            raise
+        record(result)
+        return result
+
+    return wrapper
+
+
 @_full_profile_tool
+@_logs_codex_run
 async def delegate_to_codex(
     task: str,
     workdir: str = ".",
@@ -4149,7 +4190,6 @@ async def _run_codex_core(
             "final_response": final_message or None,
             **extra,
         }
-        _log_dispatch(out, model, "codex", 0.0)
         return out
 
     final_message = final_message or _codex_text_from_events(stdout_text)
@@ -4168,10 +4208,6 @@ async def _run_codex_core(
     }
     if session_id:
         out["session_id"] = session_id
-    # Codex no pasa por `_dispatch_bounded`, asi que sin esto sus despachos no
-    # aparecerian en el registro: astra auditando el delegate no habria dejado
-    # rastro de su propia corrida.
-    _log_dispatch(out, model, "codex", 0.0)
     return out
 
 
@@ -4947,6 +4983,9 @@ _codex_saved_snapshot: tuple | None = None
 def _codex_save() -> bool:
     """Mirror changed jobs to the private snapshot, atomically."""
     global _codex_saved_snapshot
+    for jid, j in list(_codex_jobs.items()):
+        if not _codex_rt.get(jid, {}).get("locks"):
+            dispatch_log.finished("codex", j, _LOG_PATH, _LOG_MAX_BYTES)
     try:
         finished = [j for j in _codex_jobs.values() if j["status"] in _CODEX_TERMINAL]
         finished.sort(key=lambda j: j.get("finished_at") or 0)
@@ -5064,6 +5103,8 @@ def _codex_ensure_loaded() -> bool:
                             continue
                         if j["status"] in ("queued", "running"):
                             _codex_recover(j)
+                        else:
+                            dispatch_log.mark_seen("codex", jid)
                         _codex_jobs[jid] = j
             except Exception as e:  # noqa: BLE001 - a bad file must never break this server
                 logging.getLogger(__name__).warning("codex state file %s unusable: %s", f.name, redacted_exception(e))
@@ -5415,6 +5456,7 @@ def _codex_job_view(j: dict, owner: dict | None = None, *, full: bool = False) -
 
 
 @mcp.tool()
+@dispatch_log.logs_refusals("codex")
 async def submit_codex(tasks: list[dict], allow_over_quota: bool = False) -> dict:
     """Queue Codex jobs atomically. Start the returned watch with Monitor now.
     Each task needs task and accepts workdir, model, effort, sandbox, timeout_s, preset,

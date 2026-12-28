@@ -121,7 +121,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_RUN_BASH` | 1 | Enables shell execution for HTTP agents. |
 | `DELEGATE_RUN_BASH_TIMEOUT`, `DELEGATE_CLOUD_RUN_BASH_TIMEOUT`, `DELEGATE_RUN_BASH_MAX` | 120 / 600 / 1800 | Local and cloud shell timeouts and the hard cap, in seconds. |
 | `DELEGATE_RUN_BASH_CONCURRENCY`, `DELEGATE_ENV_PASSTHROUGH` | 4 / unset | Maximum concurrent shell calls and extra child environment variables, comma-separated. |
-| `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.cache/claude-delegate-local/dispatches.jsonl` / 8 MiB | Dispatch logging, log path, and rotation threshold. |
+| `DELEGATE_LOG`, `DELEGATE_LOG_PATH`, `DELEGATE_LOG_MAX_BYTES` | `1` / `~/.local/state/claude-delegate-local/dispatches.jsonl` / 8 MiB | Dispatch logging, log path, and rotation threshold. |
 | `DELEGATE_CODEX_BIN`, `DELEGATE_CODEX_MODEL`, `DELEGATE_CODEX_EFFORT` | `codex` / `gpt-6.2-sol` / `low` | Codex executable, model, and effort. |
 | `CODEX_HOME` | `~/.codex` | Codex configuration and authentication directory. |
 | `DELEGATE_CODEX_STATE_DIR`, `DELEGATE_CODEX_SESSIONS_DIR` | `~/.codex-jobs` / `~/.codex/sessions` | Job state and session logs used for quota readings. |
@@ -137,11 +137,15 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_GEMINI_MAX_CONCURRENT`, `DELEGATE_GEMINI_MAX_QUEUE` | 4 / 32 | Antigravity concurrency and queue limits per server. |
 | `DELEGATE_DSH_LAUNCHER` | Unset | Path to the launcher. Required to use the dsh tools. |
 | `DELEGATE_DSH_MODELS_FILE` | Built-in path | Set this to your model allowlist. See [the example](examples/dsh-models.json). |
+| `DELEGATE_DSH_GLM_VARIANT_FILE` | Unset | File holding one word, the GLM variant currently loaded. `sin-censura` refuses `m5-glm-*` aliases without `uncensored`. `normal` refuses those with it. Unset, missing, unreadable or any other word changes nothing. |
 | `DELEGATE_DSH_STATE_DIR` | `~/.dsh-jobs` | DeepSeek Harness job state. |
 | `DELEGATE_DSH_MAX_CONCURRENT`, `DELEGATE_DSH_MAX_PER_PROJECT`, `DELEGATE_DSH_MAX_QUEUE` | 2 / 2 / 16 | Global, per-project, and waiting-job limits. |
 | `DELEGATE_DSH_STAGGER_S`, `DELEGATE_DSH_KILL_GRACE_S` | 5 / 60 | Launch spacing and cancellation grace in seconds. |
+| `DELEGATE_DSH_LAUNCH_TIMEOUT_S` | 120 | Seconds the launcher may take to write `launcher.pid` (10 to 600). A launcher that exits with an error is reported at once. |
 | `DELEGATE_WAIT_INTERVAL`, `DELEGATE_WAIT_TAG_LOOKBACK_S` | 5 / 600 | Watcher poll interval and tag lookback in seconds. The lookback also applies when checking tag reuse. |
 | `DELEGATE_TEST_ISOLATION`, `DELEGATE_TEST_ISOLATION_ROOT` | Unset | Test-only storage guard. Presence of the first variable requires an absolute storage root in the second. |
+
+The dispatch log holds one line per finished job for the HTTP, Codex, Antigravity, dsh and Claude routes, with `route`, `status` and `failure_kind`. It never holds tasks, answers, paths or error text. A record is a job, not an attempt: a throttle retry adds `retries` to the same line and a failover adds `failed_over_from`. A task refused at submit time also gets a line. The folder is created 0700 and the file 0600. A log from an older version at `~/.cache/claude-delegate-local/` is left untouched.
 
 ### Mac mini test suites
 

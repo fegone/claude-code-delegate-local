@@ -623,3 +623,33 @@ async def test_submit_rejects_bad_ro_venv_atomically(env, monkeypatch, name):
     assert result["success"] is False
     assert "ro_venv" in result["jobs"][1]["error"]
     assert not dsh_jobs.JOBS.jobs
+
+
+async def test_launcher_that_dies_before_its_pid_is_reported_at_once(env, monkeypatch):
+    monkeypatch.setattr(dsh_jobs, "TERM_WAIT_S", 0.1)
+    J = dsh_jobs.JOBS
+    r = await J.submit([T(workdir(env / "dies-early"), "nopid=1;noresult=1;exit=3")])
+    jid = r["jobs"][0]["id"]
+    v = await wait_status(J, jid, {"lost", "failed"}, t=8)
+    assert v["status"] == "lost" and "launcher rc=3" in v["error"], v
+    assert not J.rt[jid].get("locks")
+
+
+async def test_launch_timeout_from_the_environment_outlasts_a_slow_launcher(env, monkeypatch):
+    monkeypatch.setattr(dsh_jobs, "LAUNCHER_PID_WAIT_S", 0.2)
+    monkeypatch.setenv("DELEGATE_DSH_LAUNCH_TIMEOUT_S", "30")
+    J = dsh_jobs.JOBS
+    r = await J.submit([T(workdir(env / "slow-launch"), "pid_delay=1.0")])
+    v = await wait_status(J, r["jobs"][0]["id"], {"done", "failed", "lost"})
+    assert v["status"] == "done", v
+
+
+@pytest.mark.parametrize(("value", "seconds"), [
+    (None, 120), ("", 120), ("abc", 120), ("45", 45), ("1", 10), ("-5", 10), ("99999", 600),
+])
+def test_launch_timeout_default_and_limits(monkeypatch, value, seconds):
+    if value is None:
+        monkeypatch.delenv("DELEGATE_DSH_LAUNCH_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("DELEGATE_DSH_LAUNCH_TIMEOUT_S", value)
+    assert dsh_jobs.CFG.launch_timeout_s == seconds

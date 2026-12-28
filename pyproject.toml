@@ -30,6 +30,7 @@ packages = ["guards.node", "guards.python"]
 py-modules = [
     "delegate_wait", "delegate_wait_jobs", "delegate_state", "delegate_policy", "mini_suite_guard",
     "server", "claude_jobs", "gemini_jobs", "dsh_jobs", "process_group",
+    "dispatch_log",
 ]
 
 [tool.setuptools.package-data]

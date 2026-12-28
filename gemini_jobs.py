@@ -34,6 +34,7 @@ import uuid
 from collections import deque
 
 import delegate_policy
+import dispatch_log
 import mini_suite_guard
 from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, state_directories, METADATA_FIELDS, TERMINAL, metadata, persist_failed, remote_jobs, read_json, tag_recently_used, valid_tag, watch_fields, sanitize_snapshot
 from process_group import start_managed_process
@@ -1046,6 +1047,9 @@ class GeminiJobs:
         return str(state_dir() / f"jobs.{self.sid}.json")
 
     def save(self) -> bool:
+        for jid, j in list(self.jobs.items()):
+            if not self.rt.get(jid, {}).get("locks"):
+                dispatch_log.finished("gemini", j)
         try:
             for j in self.jobs.values():
                 j.update(metadata(j, _words))
@@ -1107,6 +1111,8 @@ class GeminiJobs:
                                   else "process group termination unconfirmed; check the workdir")
                         j.update(status="lost", finished_at=time.time(),
                                  error=f"owner server restarted; {reason}")
+                    else:
+                        dispatch_log.mark_seen("gemini", jid)
                     self.jobs.setdefault(jid, j)
                 # Save the adopted snapshot BEFORE removing the dead session's file.
                 if self.save():
@@ -1140,6 +1146,7 @@ class GeminiJobs:
         return v
 
     # ── submit ──
+    @dispatch_log.logs_refusals("gemini")
     async def submit(self, tasks: list[dict]) -> dict:
         try:
             delegate_policy.check_submission()
