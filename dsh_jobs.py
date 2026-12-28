@@ -29,7 +29,8 @@ from collections import deque
 from contextlib import contextmanager
 
 import delegate_policy
-from delegate_state import enforce_isolation, isolation_environment, redacted_exception, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, read_json, owner_alive, tag_recently_used, valid_tag, watch_fields
+import dispatch_log
+from delegate_state import enforce_isolation, isolation_environment, redacted_exception, safe_text, workdir_forbidden, METADATA_FIELDS, metadata, persist_failed, read_json, owner_alive, tag_recently_used, valid_tag, watch_fields
 
 MAX_TIMEOUT_S = 7200
 DEFAULT_TIMEOUT_S = 2400
@@ -46,6 +47,8 @@ WAITER_EXIT_GRACE_S = 15
 TERMINAL = frozenset({"done", "failed", "timeout", "cancelled", "lost"})
 # Xiaomi Token Plan terms forbid automation: these aliases never run from submit_dsh.
 REFUSED_AUTOMATED = ("mimo", "xiaomi")
+# Aliases of the one model whose variant is swapped on the model host.
+GLM_PREFIX = "m5-glm-"
 DENIED_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".gemini",
                ".azure", ".kube", ".docker", ".password-store", ".local/share/keyrings", "Library")
 PUBLIC_FIELDS = ("id", "status", "model", "workdir", "timeout_s", "task_preview", "submitted_at",
@@ -223,7 +226,38 @@ def check_model(model) -> str | None:
         return err
     if model not in allowed:
         return f"modelo '{model}' no está en la allowlist dsh (permitidos: {sorted(allowed) or 'ninguno'})"
-    return None
+    return _variant_error(model, allowed)
+
+
+def _loaded_variant() -> str | None:
+    """Word in DELEGATE_DSH_GLM_VARIANT_FILE, or None (unset, unreadable, not a regular file)."""
+    path = os.getenv("DELEGATE_DSH_GLM_VARIANT_FILE", "").strip()
+    if not path:
+        return None
+    try:
+        fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            return fh.read(64).decode("utf-8").strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _variant_error(model: str, allowed: set[str]) -> str | None:
+    """Refuse the GLM variant that is not loaded, so a job never triggers a model swap."""
+    if not model.startswith(GLM_PREFIX):
+        return None
+    variant = _loaded_variant()
+    if variant not in ("sin-censura", "normal"):
+        return None
+    uncensored = variant == "sin-censura"
+    if ("uncensored" in model) == uncensored:
+        return None
+    usable = sorted(a for a in allowed
+                    if a.startswith(GLM_PREFIX) and ("uncensored" in a) == uncensored)
+    hint = ", ".join(usable) or f"an {GLM_PREFIX}* alias {'with' if uncensored else 'without'} 'uncensored'"
+    return f"model '{model}' is not loaded (loaded variant: {variant}); use {hint}"
 
 
 RO_VENV_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -289,7 +323,8 @@ def _read_artifact(run_dir, name, limit):
 
 
 def _valid_result(res):
-    if not isinstance(res, dict) or res.get("status") not in ("ok", "failed", "error", "lost", "timeout", "cancelled"):
+    if not isinstance(res, dict) or res.get("status") not in ("ok", "failed", "error", "lost", "timeout", "cancelled",
+                                                               "rejected"):
         return False
     for key, types in (("summary", (str,)), ("diff_stat", (str, dict, list)),
                        ("tokens", (int, dict)), ("wall_s", (int, float)), ("rc", (int,))):
@@ -430,6 +465,10 @@ class DshJobs:
         return str(state_dir() / f"jobs.{self.sid}.json")
 
     def save(self) -> bool:
+        for jid, j in list(self.jobs.items()):
+            # Held locks mean the run is still shown as running (teardown unconfirmed).
+            if not self.rt.get(jid, {}).get("locks"):
+                dispatch_log.finished("dsh", j)
         try:
             fin = sorted((j for j in self.jobs.values() if j["status"] in TERMINAL
                           and not self.rt.get(j["id"], {}).get("locks")),
@@ -503,6 +542,8 @@ class DshJobs:
                         self.recover(j, rj.get("processes"))
                     elif j["status"] not in TERMINAL:
                         continue
+                    else:
+                        dispatch_log.mark_seen("dsh", jid)
                     self.jobs[jid] = j
                 if self.save():
                     try:
@@ -631,6 +672,7 @@ class DshJobs:
             plan["ro_venv"] = venv
         return plan, None
 
+    @dispatch_log.logs_refusals("dsh")
     async def submit(self, tasks) -> dict:
         try:
             delegate_policy.check_submission()
@@ -1116,6 +1158,11 @@ class DshJobs:
             j.update(status="failed", failure_kind="nonzero_rc", error=f"dsh status=ok but dsh rc={res['rc']}")
         elif st == "ok" and (rc == 0 or waiter_killed):
             j["status"] = "done"
+        elif st == "rejected":
+            # The launcher blocked the patch export: keep its reason, summary and tokens.
+            reason = res.get("error")
+            reason = safe_text(reason, 200) if isinstance(reason, str) and reason else "patch export rejected"
+            j.update(status="failed", failure_kind="export_rejected", error=f"dsh rejected the run: {reason}")
         elif st == "cancelled":
             j["status"], j["error"] = "cancelled", "dsh reportó cancelled"
         elif st == "timeout":

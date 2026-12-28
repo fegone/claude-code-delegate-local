@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 
+import dispatch_log
 from delegate_policy import check_submission, child_env, nested_allowed, reserve_jobs, validate_claude_workdir
 from delegate_state import (
     TERMINAL, enforce_isolation, isolation_environment, metadata, persist_failed,
@@ -213,6 +214,8 @@ class ClaudeJobs:
             return False
 
     def save(self) -> bool:
+        for job in list(self.jobs.values()):
+            dispatch_log.finished("claude", job)
         try:
             base = enforce_isolation(self.base)
             server = dict(sid=self.sid, pid=os.getpid(), saved_at=time.time())
@@ -231,6 +234,7 @@ class ClaudeJobs:
             persist_failed(self.jobs, "claude", exc)
             return False
 
+    @dispatch_log.logs_refusals("claude")
     async def submit(self, tasks: list[dict]) -> dict:
         try:
             check_submission()
