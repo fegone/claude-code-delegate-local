@@ -2920,6 +2920,10 @@ async def _provider_admission(semaphore, provider, grace):
         semaphore.release()
 
 
+def _log_once(out: dict, log: dict) -> None:
+    _log_dispatch(out, log["requested"], log["bucket"], log["queued_s"])
+
+
 async def _dispatch_bounded(
     agent_name: str,
     task: str,
@@ -2937,7 +2941,7 @@ async def _dispatch_bounded(
         chain_id = delegate_policy.reserve_jobs(1)
     except ValueError as e:
         out = {"success": False, "error": str(e), "failure_kind": "budget"}
-        _log_dispatch(out, **log)
+        _log_once(out, log)
         return {"success": False, "error": str(e)}
     with delegate_policy.chain_scope(chain_id), ExitStack() as stack:
         token = _shell_job.set({"stack": stack})
@@ -2948,15 +2952,15 @@ async def _dispatch_bounded(
         except TimeoutError:
             out = {"success": False, "error": "dispatch_deadline", "timeout_scope": "dispatch"}
         except asyncio.CancelledError:
-            _log_dispatch({"success": False, "error": "cancelled", "failure_kind": "cancelled"}, **log)
+            _log_once({"success": False, "error": "cancelled", "failure_kind": "cancelled"}, log)
             raise
         except Exception:
-            _log_dispatch({"success": False}, **log)
+            _log_once({"success": False}, log)
             raise
         finally:
             _shell_job.reset(token)
         if isinstance(out, dict):
-            _log_dispatch(out, **log)
+            _log_once(out, log)
         return out
 
 
