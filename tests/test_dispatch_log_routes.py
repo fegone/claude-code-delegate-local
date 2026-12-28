@@ -233,7 +233,9 @@ def test_without_a_known_variant_nothing_changes(glm_models, monkeypatch, state)
 
 
 @pytest.mark.parametrize("kind", ["fifo", "symlink"])
-def test_the_log_never_blocks_on_a_fifo_or_follows_a_link(tmp_path, kind):
+def test_the_log_never_blocks_on_a_fifo_or_follows_a_link(tmp_path, monkeypatch, kind):
+    # The test boundary resolves links before the open; production does not.
+    monkeypatch.setattr(dispatch_log, "enforce_isolation", lambda p: p)
     path, other = tmp_path / "dispatches.jsonl", tmp_path / "other.txt"
     other.write_text("keep")
     other.chmod(0o644)
@@ -243,7 +245,7 @@ def test_the_log_never_blocks_on_a_fifo_or_follows_a_link(tmp_path, kind):
 
 
 def test_free_text_from_caller_or_backend_stays_out_of_the_log(log):
-    dispatch_log.refused("dsh", [{"model": "sk-abc123"}], {"error": "modelo 'sk-abc123' no está en la allowlist dsh"})
+    dispatch_log.refused("dsh", [{"model": "sk-abc123"}], {"success": False, "error": "modelo 'sk-abc123' no está en la allowlist dsh"})
     server._log_dispatch({"success": True, "fallback_note": SECRET, "failover_note": SECRET}, "m", "local", 0.0)
     assert log()[0]["requested_model"] == "unlisted"
     assert "sk-abc123" not in log.path.read_text()
