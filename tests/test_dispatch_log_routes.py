@@ -6,10 +6,14 @@ import asyncio
 import json
 import os
 import stat
+import sys
+import uuid
 
 import pytest
 
-import dispatch_log
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import dispatch_log  # noqa: E402
 import dsh_jobs
 import gemini_jobs
 import server
@@ -17,6 +21,12 @@ from tests.test_codex_jobs import T as CT, _wait, fake  # noqa: F401 - fixture
 from tests.test_dsh_jobs import T as DT, env, wait_status, workdir  # noqa: F401 - fixture
 
 SECRET = "PRIVATE-TASK-TEXT"
+
+
+@pytest.fixture(autouse=True)
+def own_chain(monkeypatch):
+    """The job budget is shared by the whole session: do not spend other tests' share."""
+    monkeypatch.setenv("DELEGATE_CHAIN_ID", uuid.uuid4().hex)
 
 
 @pytest.fixture
