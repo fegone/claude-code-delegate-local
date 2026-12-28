@@ -141,6 +141,7 @@ Set these variables in the Claude Code MCP environment.
 | `DELEGATE_DSH_STATE_DIR` | `~/.dsh-jobs` | DeepSeek Harness job state. |
 | `DELEGATE_DSH_MAX_CONCURRENT`, `DELEGATE_DSH_MAX_PER_PROJECT`, `DELEGATE_DSH_MAX_QUEUE` | 2 / 2 / 16 | Global, per-project, and waiting-job limits. |
 | `DELEGATE_DSH_STAGGER_S`, `DELEGATE_DSH_KILL_GRACE_S` | 5 / 60 | Launch spacing and cancellation grace in seconds. |
+| `DELEGATE_DSH_LAUNCH_TIMEOUT_S` | 120 | Seconds the launcher may take to write `launcher.pid` (10 to 600). A launcher that exits with an error is reported at once. |
 | `DELEGATE_WAIT_INTERVAL`, `DELEGATE_WAIT_TAG_LOOKBACK_S` | 5 / 600 | Watcher poll interval and tag lookback in seconds. The lookback also applies when checking tag reuse. |
 | `DELEGATE_TEST_ISOLATION`, `DELEGATE_TEST_ISOLATION_ROOT` | Unset | Test-only storage guard. Presence of the first variable requires an absolute storage root in the second. |
 

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-28. slow dsh launches)
+- **`submit_dsh` no longer marks a slow launch `lost` after 30 s.** The wait for `launcher.pid` is now 120 s and set by `DELEGATE_DSH_LAUNCH_TIMEOUT_S` (10 to 600). A launcher that exits with an error before that is reported at once. Cancelling a job that has not written the file can take up to the same wait.
+
 ### Fixed (2026-12-28. dispatch log, rejected dsh runs, unloaded GLM variant)
 - **The dispatch log records every finished job.** One line per job for HTTP, Codex, Antigravity, dsh and Claude, including failures and refused tasks, with `status` and `failure_kind`. The `error_kind` field (a prefix of the error text) is gone.
 - **New default log path.** `~/.local/state/claude-delegate-local/dispatches.jsonl` (folder 0700, file 0600). `DELEGATE_LOG_PATH` still wins. The old file is not moved.

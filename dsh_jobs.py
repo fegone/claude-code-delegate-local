@@ -40,7 +40,10 @@ JOBS_KEEP = 200
 MAX_RESULT_BYTES = 1024 * 1024
 CANCEL_WAIT_S = 15
 TERM_WAIT_S = 2
-LAUNCHER_PID_WAIT_S = 30
+# How long the launcher may take to write launcher.pid. A loaded machine needs well over 30 s; a launcher
+# that exits with an error is reported at once, so a generous default costs nothing there.
+LAUNCHER_PID_WAIT_S = 120
+LAUNCHER_PID_WAIT_RANGE = (10, 600)
 # After dsh-run.sh (launcher.pid) exits, dsh-herdr.sh still has to notice result.json (DSH_POLL_S, 2 s),
 # print it and exit 0. Tearing it down sooner SIGTERMs it (rc=-15) and a good run is called failed.
 WAITER_EXIT_GRACE_S = 15
@@ -93,6 +96,13 @@ class Config:
     @property
     def kill_grace_s(self) -> float:
         return float(os.getenv("DELEGATE_DSH_KILL_GRACE_S", "60"))
+
+    @property
+    def launch_timeout_s(self) -> float:
+        if not os.getenv("DELEGATE_DSH_LAUNCH_TIMEOUT_S"):
+            return LAUNCHER_PID_WAIT_S
+        low, high = LAUNCHER_PID_WAIT_RANGE
+        return min(high, max(low, _env_int("DELEGATE_DSH_LAUNCH_TIMEOUT_S", LAUNCHER_PID_WAIT_S)))
 
     @property
     def launcher(self) -> str:
@@ -891,7 +901,7 @@ class DshJobs:
             rt["proc"] = proc
             j["pid"] = proc.pid
             rt["groups"] = {proc.pid: _process_info(proc.pid)}
-            pid_deadline = time.monotonic() + LAUNCHER_PID_WAIT_S
+            pid_deadline = time.monotonic() + CFG.launch_timeout_s
             rt["pid_deadline"] = pid_deadline
             self.save()
             communication = asyncio.create_task(_wait_with_stderr(proc))
@@ -906,7 +916,15 @@ class DshJobs:
             deadline = time.monotonic() + j["timeout_s"] + CFG.kill_grace_s
             while True:
                 self.capture_launcher(j, rt)
-                if not rt.get("launcher_identity") and time.monotonic() >= pid_deadline:
+                # An error exit before launcher.pid means nothing started: do not wait out the deadline.
+                # A signal death (negative rc) proves nothing, the pane command may still run.
+                died = proc.returncode is not None and proc.returncode > 0 and not rt.get("launcher_identity")
+                if died:
+                    self.capture_launcher(j, rt)  # the file may have landed just before the exit
+                    died = not rt.get("launcher_identity") and not rt.get("launcher_inspection_failed")
+                    if died:
+                        rt["pid_deadline"] = time.monotonic()
+                if not rt.get("launcher_identity") and (died or time.monotonic() >= pid_deadline):
                     await self.stop_run(j, rt)
                     if rt.get("teardown_pending"):
                         return
@@ -1119,7 +1137,7 @@ class DshJobs:
         fd = os.open(out / "cancel", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         deadline = time.monotonic() + CANCEL_WAIT_S if rt.get("launcher_identity") else time.monotonic()
-        pid_deadline = rt.get("pid_deadline", time.monotonic() + LAUNCHER_PID_WAIT_S)
+        pid_deadline = rt.get("pid_deadline", time.monotonic() + CFG.launch_timeout_s)
         while time.monotonic() < deadline or (not rt.get("launcher_identity") and time.monotonic() < pid_deadline):
             self.capture_launcher(j, rt)
             if rt.get("launcher_identity") and not self.launcher_alive(rt):
