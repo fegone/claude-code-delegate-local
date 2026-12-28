@@ -1376,13 +1376,13 @@ CROSS_PROCESS_SLOTS = os.getenv("DELEGATE_CROSS_PROCESS_SLOTS", "1").lower() not
 _LOG_PATH = dispatch_log.LOG_PATH
 _LOG_MAX_BYTES = dispatch_log.LOG_MAX_BYTES
 _LOG_FIELDS = (
-    "success", "model", "response_model", "fallback_note", "terminal_text", "agent_name", "agent_source",
+    "success", "model", "response_model", "terminal_text", "agent_name", "agent_source",
     "turns", "max_turns", "tool_calls", "malformed_calls", "deduped_calls",
     "evicted_tool_results", "nudges", "resumed_after_nudge", "elapsed_s",
     "tokens_in", "tokens_out", "cache_read_tokens", "cache_creation_tokens",
     "cache_hit_pct", "stop_reason", "hit_turn_limit", "incomplete",
     "bash_calls", "bash_failures", "last_bash_exit", "timeout_scope",
-    "failed_over_from", "requested_model", "failover_note", "model_used", "failover_tried", "turn_failed",
+    "failed_over_from", "requested_model", "model_used", "failover_tried", "turn_failed",
 )
 
 

@@ -230,3 +230,36 @@ def test_without_a_known_variant_nothing_changes(glm_models, monkeypatch, state)
     elif state == "binary":
         glm_models.write_bytes(b"\xff\xfe")
     assert dsh_jobs.check_model(GLM) is None and dsh_jobs.check_model(FREE) is None
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink"])
+def test_the_log_never_blocks_on_a_fifo_or_follows_a_link(tmp_path, kind):
+    path, other = tmp_path / "dispatches.jsonl", tmp_path / "other.txt"
+    other.write_text("keep")
+    other.chmod(0o644)
+    os.mkfifo(path) if kind == "fifo" else path.symlink_to(other)
+    dispatch_log.write({"route": "http"}, path=path)
+    assert other.read_text() == "keep" and stat.S_IMODE(other.stat().st_mode) == 0o644
+
+
+def test_free_text_from_caller_or_backend_stays_out_of_the_log(log):
+    dispatch_log.refused("dsh", [{"model": "sk-abc123"}], {"error": "modelo 'sk-abc123' no está en la allowlist dsh"})
+    server._log_dispatch({"success": True, "fallback_note": SECRET, "failover_note": SECRET}, "m", "local", 0.0)
+    assert log()[0]["requested_model"] == "unlisted"
+    assert "sk-abc123" not in log.path.read_text()
+
+
+async def test_cancel_does_not_wait_for_a_launcher_that_already_failed(env, monkeypatch):
+    monkeypatch.setattr(dsh_jobs, "TERM_WAIT_S", 0.1)
+
+    class Failed:
+        returncode, pid = 3, None
+    jobs = dsh_jobs.DshJobs()
+    monkeypatch.setattr(jobs, "capture_launcher", lambda j, rt: None)
+
+    async def teardown(j, rt):
+        rt["teardown_confirmed"] = True
+    monkeypatch.setattr(jobs, "teardown_processes", teardown)
+    rt = {"proc": Failed(), "pid_deadline": dsh_jobs.time.monotonic() + 60}
+    await asyncio.wait_for(jobs.stop_run({"out_dir": str(env / "failed-run" / "out")}, rt), timeout=2)
+    assert rt["missing_launcher"]

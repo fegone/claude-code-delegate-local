@@ -113,11 +113,11 @@ def write(record: dict, path=None, max_bytes: int | None = None) -> None:
                 log_path.replace(log_path.with_suffix(".jsonl.1"))
         except OSError:
             pass
-        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             if stat.S_ISREG(os.fstat(fd).st_mode):
                 os.fchmod(fd, 0o600)
-            os.write(fd, line)
+                os.write(fd, line)
         finally:
             os.close(fd)
     except IsolationViolation:
@@ -199,9 +199,11 @@ def refused(route: str, tasks, result) -> None:
             task = items[index] if isinstance(index, int) and 0 <= index < len(items) else None
             task = task if isinstance(task, dict) else {}
             kind = classify(entry.get("error"), entry.get("failure_kind"))
+            # A refused model is free text from the caller: it could be anything, even a key.
+            name = "unlisted" if kind == "model_not_allowed" else safe_name(task.get("model") or task.get("family"))
             records.append({
                 "route": route, "bucket": route, "status": status_for(kind), "success": False,
-                "failure_kind": kind, "requested_model": safe_name(task.get("model") or task.get("family")),
+                "failure_kind": kind, "requested_model": name,
             })
     except Exception:  # noqa: BLE001
         return

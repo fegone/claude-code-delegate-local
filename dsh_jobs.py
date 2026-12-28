@@ -1142,6 +1142,10 @@ class DshJobs:
             self.capture_launcher(j, rt)
             if rt.get("launcher_identity") and not self.launcher_alive(rt):
                 break
+            waiter = rt.get("proc")
+            if (waiter is not None and (waiter.returncode or 0) > 0 and not rt.get("launcher_identity")
+                    and not rt.get("launcher_inspection_failed")):
+                break  # It failed on its own before any pid: nothing left to wait for.
             await asyncio.sleep(0.05)
         rt["missing_launcher"] = not rt.get("launcher_identity")
         await self.teardown_processes(j, rt)
