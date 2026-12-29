@@ -9,7 +9,15 @@ if [ $# -ne 4 ] || [ "$1" != exec ] || [ "$2" != --output-last-message ] || [ "$
   echo "gga codex shim: unexpected arguments, refusing to run" >&2; exit 64
 fi
 shift
-fs='{":minimal"="read",":project_roots"={"."="read","**/.env"="none","**/.env.[!es]*"="none","**/.env.staging*"="none","**/*.env"="none","**/secrets/**"="none","**/*.key"="none","**/*.pem"="none","**/*.p8"="none","**/*.p12"="none","**/*.jks"="none","**/*.keystore"="none"}}'
+# Read-only git, so the reviewer can tell new lines from old ones. /usr/bin/git needs the Apple command line
+# tools, and in a worktree the repository data lives outside the project root.
+extra=""
+allow() { case "$1" in *['"\\']*) return;; esac; [ -d "$1" ] && extra="$extra\"$1\"=\"read\","; return 0; }
+allow /Library/Developer/CommandLineTools
+gitdir=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && allow "$gitdir"
+# The user's own git config stays closed: tell git not to look for it.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0
+fs='{":minimal"="read",'"$extra"'":project_roots"={"."="read","**/.env"="none","**/.env.[!es]*"="none","**/.env.staging*"="none","**/*.env"="none","**/secrets/**"="none","**/*.key"="none","**/*.pem"="none","**/*.p8"="none","**/*.p12"="none","**/*.jks"="none","**/*.keystore"="none"}}'
 exec "$real" exec -m "${GGA_CODEX_MODEL:-gpt-6.2-sol}" -c "model_reasoning_effort=\"${GGA_CODEX_EFFORT:-low}\"" \
   --ignore-user-config -c 'forced_login_method="chatgpt"' -c 'cli_auth_credentials_store="file"' \
   -c 'approval_policy="never"' -c 'default_permissions="gga"' -c "permissions.gga.filesystem=$fs" \
